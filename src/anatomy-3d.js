@@ -13,18 +13,523 @@ let cachedSkullModel = null;
 let cachedMuscleMap = null;
 
 // Palette definitions matching Stage 2.6
-const METALLIC_SLATE_COLOR = 0x82888e;       // Mode A neutral sculpted medical slate
-const ANATOMICAL_TERRACOTTA_COLOR = 0xa85b50;// Mode B deep muscle terracotta
-const SKIN_COLOR = 0xdfc2b2;                 // Natural outer body surface
-const BONE_COLOR = 0xe5dfd2;                 // Mode B cranial bone ivory
-const BONE_SLATE_COLOR = 0x8a9098;           // Mode A cranial metallic tone
-const PRIMARY_HIGHLIGHT = 0xc9f25b;          // Signature LEAN MODE lime
-const MUTED_COLOR = 0x242a2f;                // Dimmed non-inspected muscles
+export const METALLIC_SLATE_COLOR = 0x82888e;       // Mode A neutral sculpted medical slate
+export const ANATOMICAL_TERRACOTTA_COLOR = 0xa85b50;// Mode B deep muscle terracotta
+export const SKIN_COLOR = 0xdfc2b2;                 // Natural outer body surface
+export const BONE_COLOR = 0xe5dfd2;                 // Mode B cranial bone ivory
+export const BONE_SLATE_COLOR = 0x8a9098;           // Mode A cranial metallic tone
+export const PRIMARY_HIGHLIGHT = 0xc9f25b;          // Signature LEAN MODE lime
+export const MUTED_COLOR = 0x242a2f;                // Dimmed non-inspected muscles
+export const PEAK_PULSE_COLOR = 0x384800;          // Subtle olive-lime emissive pulse for newly activated muscles
+export const PULSE_DURATION = 400;                 // Total pulse duration (~400ms)
+export const PULSE_PEAK_TIME = 120;                // Peak pulse intensity at ~120ms
+
+export const ANATOMY_PALETTE = {
+  METALLIC_SLATE: METALLIC_SLATE_COLOR,
+  ANATOMICAL_TERRACOTTA: ANATOMICAL_TERRACOTTA_COLOR,
+  SKIN: SKIN_COLOR,
+  BONE: BONE_COLOR,
+  BONE_SLATE: BONE_SLATE_COLOR,
+  PRIMARY_HIGHLIGHT: PRIMARY_HIGHLIGHT,
+  MUTED: MUTED_COLOR
+};
 
 // Clipping planes for Half-Body mode
 // Anatomical right: X < 0, Anatomical left: X > 0
 const skinClipPlane = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0.0);
 const muscleClipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0.0);
+
+/**
+ * Standard cubic ease-out curve for smooth visual deceleration: f(t) = 1 - (1 - t)^3
+ */
+export function easeOutCubic(t) {
+  const clamped = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - clamped, 3);
+}
+
+/**
+ * Evaluates whether prefers-reduced-motion is requested by user environment
+ */
+export function prefersReducedMotion() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/**
+ * Returns an array of materials from a mesh safely handling single and array material types
+ */
+export function getMeshMaterials(mesh) {
+  if (!mesh || !mesh.material) return [];
+  return Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+}
+
+/**
+ * Computes target visual state for a given mesh and heatmap/inspection context
+ */
+export function computeTargetMeshVisualState(mesh, heatmapData, inspectedMuscleId, presentationMode = "full", activeInspectedGroup = null) {
+  const baseColorHex = presentationMode === "full" ? METALLIC_SLATE_COLOR : ANATOMICAL_TERRACOTTA_COLOR;
+  const g = mesh.userData?.group || "General";
+  const cId = getCanonicalMuscleIdForMesh(mesh.name, g);
+  const isTrainedDay = heatmapData !== null && typeof heatmapData === "object" && !!heatmapData.muscles;
+
+  if (inspectedMuscleId) {
+    if (g === activeInspectedGroup || cId === inspectedMuscleId) {
+      return {
+        colorHex: PRIMARY_HIGHLIGHT,
+        opacity: 1.0,
+        transparent: false,
+        emissiveHex: 0x283800,
+        isInspectedHighlight: true,
+        canonicalId: cId,
+        group: g
+      };
+    } else {
+      return {
+        colorHex: MUTED_COLOR,
+        opacity: 0.35,
+        transparent: true,
+        emissiveHex: 0x000000,
+        isInspectedHighlight: false,
+        canonicalId: cId,
+        group: g
+      };
+    }
+  } else if (isTrainedDay && heatmapData.muscles && heatmapData.muscles[cId]) {
+    const mInfo = heatmapData.muscles[cId];
+    const colorStr = mInfo.color || "#82888e";
+    const hex = parseInt(colorStr.replace("#", "0x"), 16);
+    return {
+      colorHex: hex,
+      opacity: 1.0,
+      transparent: false,
+      emissiveHex: 0x000000,
+      isInspectedHighlight: false,
+      canonicalId: cId,
+      group: g
+    };
+  } else {
+    return {
+      colorHex: baseColorHex,
+      opacity: 1.0,
+      transparent: false,
+      emissiveHex: 0x000000,
+      isInspectedHighlight: false,
+      canonicalId: cId,
+      group: g
+    };
+  }
+}
+
+/**
+ * Standalone color transition controller managing material interpolation across animation frames
+ */
+export class AnatomyColorTransitionController {
+  constructor(options = {}) {
+    this.getMeshes = typeof options.getMeshes === "function" ? options.getMeshes : (() => []);
+    this.isMeshPulsing = typeof options.isMeshPulsing === "function" ? options.isMeshPulsing : null;
+    this.onFrame = options.onFrame || null;
+    this.onComplete = options.onComplete || null;
+    this.duration = typeof options.duration === "number" ? options.duration : 300;
+    this.animFrameId = null;
+    this.activeEntries = [];
+  }
+
+  isAnimating() {
+    return this.animFrameId !== null;
+  }
+
+  cancel() {
+    if (this.animFrameId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.animFrameId);
+      }
+      this.animFrameId = null;
+    }
+    this.activeEntries = [];
+  }
+
+  destroy() {
+    this.cancel();
+  }
+
+  transition(options = {}) {
+    const {
+      heatmapData = null,
+      inspectedMuscleId = null,
+      presentationMode = "full",
+      immediate = false,
+      duration = this.duration
+    } = options;
+
+    // Cancel previous in-flight transition before starting new one
+    this.cancel();
+
+    const meshes = Array.from(this.getMeshes());
+    if (!meshes.length) return;
+
+    // Identify active inspected group if an inspectedMuscleId is active
+    let activeInspectedGroup = null;
+    if (inspectedMuscleId) {
+      for (const mesh of meshes) {
+        const cId = getCanonicalMuscleIdForMesh(mesh.name, mesh.userData?.group);
+        if (cId === inspectedMuscleId) {
+          activeInspectedGroup = mesh.userData?.group || null;
+          break;
+        }
+      }
+    }
+
+    const shouldAnimate = !immediate && duration > 0 && !prefersReducedMotion();
+    const entries = [];
+
+    for (const mesh of meshes) {
+      const targetState = computeTargetMeshVisualState(
+        mesh,
+        heatmapData,
+        inspectedMuscleId,
+        presentationMode,
+        activeInspectedGroup
+      );
+
+      const materials = getMeshMaterials(mesh);
+      for (const mat of materials) {
+        if (!mat) continue;
+
+        // Apply non-color visual properties immediately
+        mat.opacity = targetState.opacity;
+        mat.transparent = targetState.transparent;
+        if (mat.emissive && typeof mat.emissive.setHex === "function") {
+          if (!this.isMeshPulsing || !this.isMeshPulsing(mesh)) {
+            mat.emissive.setHex(targetState.emissiveHex);
+          }
+        }
+
+        if (!mat.color || typeof mat.color.copy !== "function") continue;
+
+        if (!shouldAnimate) {
+          mat.color.setHex(targetState.colorHex);
+        } else {
+          // If mesh is actively inspected highlight, preserve lime highlight immediately without lerping
+          if (targetState.isInspectedHighlight) {
+            mat.color.setHex(targetState.colorHex);
+          } else {
+            // Allocate / reuse persistent THREE.Color on material to avoid GC pressure
+            if (!mat._leanStartColor) mat._leanStartColor = new THREE.Color();
+            if (!mat._leanTargetColor) mat._leanTargetColor = new THREE.Color();
+
+            // Starting color is the currently displayed/interpolated color
+            mat._leanStartColor.copy(mat.color);
+            mat._leanTargetColor.setHex(targetState.colorHex);
+
+            entries.push({
+              material: mat,
+              startColor: mat._leanStartColor,
+              targetColor: mat._leanTargetColor
+            });
+          }
+        }
+      }
+    }
+
+    if (!shouldAnimate || entries.length === 0) {
+      if (typeof this.onComplete === "function") {
+        this.onComplete();
+      }
+      return;
+    }
+
+    this.activeEntries = entries;
+    let startTime = null;
+
+    const step = (timestamp) => {
+      const now = typeof timestamp === "number" ? timestamp : (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now());
+      if (startTime === null) {
+        startTime = now;
+      }
+      const elapsed = now - startTime;
+      const progress = Math.min(Math.max(elapsed / duration, 0), 1);
+      const alpha = easeOutCubic(progress);
+
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        entry.material.color.lerpColors(entry.startColor, entry.targetColor, alpha);
+      }
+
+      if (typeof this.onFrame === "function") {
+        this.onFrame({ progress, alpha, elapsed });
+      }
+
+      if (progress < 1) {
+        this.animFrameId = requestAnimationFrame(step);
+      } else {
+        // Guarantee final exact match to target color
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          entry.material.color.copy(entry.targetColor);
+        }
+        this.animFrameId = null;
+        this.activeEntries = [];
+        if (typeof this.onComplete === "function") {
+          this.onComplete();
+        }
+      }
+    };
+
+    this.animFrameId = requestAnimationFrame(step);
+  }
+}
+
+/**
+ * Safely extracts recorded set count for a canonical muscle ID from daily heatmap data
+ */
+export function getSetsFromHeatmap(heatmapData, canonicalId) {
+  if (!heatmapData || typeof heatmapData !== "object" || !heatmapData.muscles) return 0;
+  const m = heatmapData.muscles[canonicalId];
+  if (!m || typeof m.sets !== "number" || isNaN(m.sets) || m.sets <= 0) return 0;
+  return m.sets;
+}
+
+/**
+ * Evaluates which canonical muscle IDs have transitioned from 0 sets to >= 1 sets
+ * as a result of a saved workout session.
+ *
+ * @param {Map<string, number>|Object} beforeSets - Map or object of canonical IDs to previous set counts
+ * @param {Map<string, number>|Object} afterSets - Map or object of canonical IDs to new set counts
+ * @param {Iterable<string>} canonicalIds - List or set of canonical IDs to evaluate
+ * @returns {string[]} Array of newly activated canonical muscle IDs
+ */
+export function evaluateWorkoutSaveActivation(beforeSets, afterSets, canonicalIds) {
+  const newlyActivated = [];
+  if (!beforeSets || !afterSets || !canonicalIds) return newlyActivated;
+
+  for (const cId of canonicalIds) {
+    const prev = typeof beforeSets.get === "function" ? (beforeSets.get(cId) || 0) : (beforeSets[cId] || 0);
+    const next = typeof afterSets.get === "function" ? (afterSets.get(cId) || 0) : (afterSets[cId] || 0);
+    const prevCount = typeof prev === "number" && !isNaN(prev) ? prev : 0;
+    const nextCount = typeof next === "number" && !isNaN(next) ? next : 0;
+
+    if (prevCount === 0 && nextCount > 0) {
+      newlyActivated.push(cId);
+    }
+  }
+
+  return newlyActivated;
+}
+
+/**
+ * Evaluates which canonical muscle IDs have transitioned from 0 sets to >= 1 sets
+ *
+ * @param {Map<string, number>} lastSetCounts - Map of canonical IDs to previous set counts
+ * @param {Object|null} nextHeatmap - Current heatmap data
+ * @param {Iterable<string>} canonicalIds - List or set of canonical IDs to evaluate
+ * @returns {string[]} Array of newly activated canonical muscle IDs
+ */
+export function evaluateNewlyActivatedMuscles(lastSetCounts, nextHeatmap, canonicalIds) {
+  const newlyActivated = [];
+  if (!lastSetCounts || !canonicalIds) return newlyActivated;
+
+  for (const cId of canonicalIds) {
+    const prevSets = lastSetCounts.get(cId) || 0;
+    const newSets = getSetsFromHeatmap(nextHeatmap, cId);
+    if (prevSets === 0 && newSets > 0) {
+      newlyActivated.push(cId);
+    }
+  }
+
+  return newlyActivated;
+}
+
+/**
+ * Returns the underlying base emissive hex for a mesh given current inspection context
+ */
+export function getBaseEmissiveHex(mesh, inspectedMuscleId, activeInspectedGroup) {
+  if (inspectedMuscleId && mesh) {
+    const g = mesh.userData?.group || "General";
+    const cId = getCanonicalMuscleIdForMesh(mesh.name, g);
+    if (g === activeInspectedGroup || cId === inspectedMuscleId) {
+      return 0x283800; // Selected muscle inspection emissive highlight
+    }
+  }
+  return 0x000000;
+}
+
+/**
+ * Evaluates pulse intensity curve:
+ * - 0ms -> 0.0
+ * - 120ms -> 1.0 (smooth sine ease into peak)
+ * - 400ms -> 0.0 (smooth cubic decay back to base)
+ */
+export function getPulseIntensity(elapsedMs, duration = PULSE_DURATION, peakTime = PULSE_PEAK_TIME) {
+  if (elapsedMs <= 0) return 0;
+  if (elapsedMs >= duration) return 0;
+
+  if (elapsedMs <= peakTime) {
+    const u = elapsedMs / peakTime;
+    return Math.sin((u * Math.PI) / 2);
+  } else {
+    const v = (elapsedMs - peakTime) / (duration - peakTime);
+    const rem = 1 - v;
+    return rem * rem * rem;
+  }
+}
+
+/**
+ * Standalone pulse animation controller managing emissive highlight pulses for newly activated muscles
+ */
+export class AnatomyPulseController {
+  constructor(options = {}) {
+    this.getMeshesByCanonical = typeof options.getMeshesByCanonical === "function"
+      ? options.getMeshesByCanonical
+      : (() => new Map());
+    this.getInspectedContext = typeof options.getInspectedContext === "function"
+      ? options.getInspectedContext
+      : (() => ({ inspectedMuscleId: null, activeInspectedGroup: null }));
+    this.onFrame = options.onFrame || null;
+    this.onComplete = options.onComplete || null;
+    this.duration = typeof options.duration === "number" ? options.duration : PULSE_DURATION;
+    this.peakTime = typeof options.peakTime === "number" ? options.peakTime : PULSE_PEAK_TIME;
+    this.peakColorHex = typeof options.peakColorHex === "number" ? options.peakColorHex : PEAK_PULSE_COLOR;
+
+    this.animFrameId = null;
+    this.activePulses = new Map(); // canonicalId -> PulseEntry
+    this.pulsingMeshSet = new Set(); // Set of meshes currently being animated
+
+    this._tempBaseColor = new THREE.Color();
+    this._tempPeakColor = new THREE.Color(this.peakColorHex);
+  }
+
+  isAnimating() {
+    return this.animFrameId !== null;
+  }
+
+  isMeshPulsing(mesh) {
+    return this.pulsingMeshSet.has(mesh);
+  }
+
+  restoreBaseEmissive() {
+    const { inspectedMuscleId, activeInspectedGroup } = this.getInspectedContext();
+    for (const entry of this.activePulses.values()) {
+      for (const item of entry.items) {
+        const baseHex = getBaseEmissiveHex(item.mesh, inspectedMuscleId, activeInspectedGroup);
+        for (const mat of item.materials) {
+          if (mat && mat.emissive && typeof mat.emissive.setHex === "function") {
+            mat.emissive.setHex(baseHex);
+          }
+        }
+      }
+    }
+  }
+
+  cancel() {
+    if (this.animFrameId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.animFrameId);
+      }
+      this.animFrameId = null;
+    }
+    this.restoreBaseEmissive();
+    this.activePulses.clear();
+    this.pulsingMeshSet.clear();
+  }
+
+  destroy() {
+    this.cancel();
+  }
+
+  trigger(canonicalIds = [], options = {}) {
+    if (!Array.isArray(canonicalIds) || canonicalIds.length === 0) return;
+    if (prefersReducedMotion()) return;
+
+    const duration = typeof options.duration === "number" ? options.duration : this.duration;
+    const peakTime = typeof options.peakTime === "number" ? options.peakTime : this.peakTime;
+
+    // Cancel and safely replace previous in-flight pulses before starting new activation
+    this.cancel();
+
+    const meshesByCanonical = this.getMeshesByCanonical();
+
+    for (const cId of canonicalIds) {
+      const meshes = meshesByCanonical.get(cId) || [];
+      if (!meshes.length) continue;
+
+      const items = [];
+      for (const mesh of meshes) {
+        this.pulsingMeshSet.add(mesh);
+        items.push({
+          mesh,
+          materials: getMeshMaterials(mesh)
+        });
+      }
+
+      this.activePulses.set(cId, {
+        canonicalId: cId,
+        startTime: null,
+        duration,
+        peakTime,
+        items
+      });
+    }
+
+    if (this.activePulses.size === 0) return;
+
+    const step = (timestamp) => {
+      const now = typeof timestamp === "number" ? timestamp : (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now());
+      const { inspectedMuscleId, activeInspectedGroup } = this.getInspectedContext();
+      let allDone = true;
+
+      for (const [cId, entry] of Array.from(this.activePulses.entries())) {
+        if (entry.startTime === null) {
+          entry.startTime = now;
+        }
+        const elapsed = now - entry.startTime;
+        if (elapsed >= entry.duration) {
+          for (const item of entry.items) {
+            this.pulsingMeshSet.delete(item.mesh);
+            const baseHex = getBaseEmissiveHex(item.mesh, inspectedMuscleId, activeInspectedGroup);
+            for (const mat of item.materials) {
+              if (mat && mat.emissive && typeof mat.emissive.setHex === "function") {
+                mat.emissive.setHex(baseHex);
+              }
+            }
+          }
+          this.activePulses.delete(cId);
+        } else {
+          allDone = false;
+          const intensity = getPulseIntensity(elapsed, entry.duration, entry.peakTime);
+
+          for (const item of entry.items) {
+            const baseHex = getBaseEmissiveHex(item.mesh, inspectedMuscleId, activeInspectedGroup);
+            this._tempBaseColor.setHex(baseHex);
+
+            for (const mat of item.materials) {
+              if (mat && mat.emissive && typeof mat.emissive.lerpColors === "function") {
+                mat.emissive.lerpColors(this._tempBaseColor, this._tempPeakColor, intensity);
+              }
+            }
+          }
+        }
+      }
+
+      if (typeof this.onFrame === "function") {
+        this.onFrame({ activeCount: this.activePulses.size });
+      }
+
+      if (!allDone && this.activePulses.size > 0) {
+        this.animFrameId = requestAnimationFrame(step);
+      } else {
+        this.animFrameId = null;
+        this.pulsingMeshSet.clear();
+        if (typeof this.onComplete === "function") {
+          this.onComplete();
+        }
+      }
+    };
+
+    this.animFrameId = requestAnimationFrame(step);
+  }
+}
 
 /**
  * Maps a 3D mesh part/group to its corresponding canonical 16-muscle identifier
@@ -221,6 +726,36 @@ export async function createAnatomy3DViewer(container, options = {}) {
   // 6. Load Models
   const loader = new GLTFLoader();
   const muscleMeshes = new Map();
+  const meshesByCanonical = new Map();
+  const lastSetCounts = new Map();
+  let isInitialSetupComplete = false;
+
+  function getActiveInspectedGroup() {
+    if (!currentInspectedId) return null;
+    const meshes = meshesByCanonical.get(currentInspectedId);
+    if (meshes && meshes[0] && meshes[0].userData?.group) {
+      return meshes[0].userData.group;
+    }
+    return null;
+  }
+
+  const pulseController = new AnatomyPulseController({
+    getMeshesByCanonical: () => meshesByCanonical,
+    getInspectedContext: () => ({
+      inspectedMuscleId: currentInspectedId,
+      activeInspectedGroup: getActiveInspectedGroup()
+    }),
+    duration: PULSE_DURATION,
+    peakTime: PULSE_PEAK_TIME,
+    peakColorHex: PEAK_PULSE_COLOR
+  });
+
+  const transitionController = new AnatomyColorTransitionController({
+    getMeshes: () => Array.from(muscleMeshes.values()),
+    isMeshPulsing: (mesh) => pulseController.isMeshPulsing(mesh),
+    duration: 300
+  });
+
   let skinModel = null;
   let skullModel = null;
   let muscleModel = null;
@@ -323,68 +858,44 @@ export async function createAnatomy3DViewer(container, options = {}) {
       }
     });
 
+    for (const mesh of muscleMeshes.values()) {
+      const g = mesh.userData?.group || "General";
+      const cId = getCanonicalMuscleIdForMesh(mesh.name, g);
+      let list = meshesByCanonical.get(cId);
+      if (!list) {
+        list = [];
+        meshesByCanonical.set(cId, list);
+      }
+      list.push(mesh);
+    }
+
+    for (const cId of meshesByCanonical.keys()) {
+      lastSetCounts.set(cId, getSetsFromHeatmap(currentHeatmapData, cId));
+    }
+
     skinModel.visible = (presentationMode === "half");
     scene.add(skinModel);
     scene.add(skullModel);
     scene.add(muscleModel);
 
-    recolorMuscles();
+    recolorMuscles({ immediate: true });
+    isInitialSetupComplete = true;
     if (loadingEl) loadingEl.style.display = "none";
   }
 
-  await loadModels();
-
   // 7. Shading & Heatmap Coloring Logic
-  function recolorMuscles() {
-    const isTrainedDay = currentHeatmapData !== null && currentHeatmapData.muscles;
-    const baseColor = presentationMode === "full" ? METALLIC_SLATE_COLOR : ANATOMICAL_TERRACOTTA_COLOR;
-
-    // Check if an inspected muscle has an active group
-    let activeInspectedGroup = null;
-    if (currentInspectedId) {
-      for (const [, mesh] of muscleMeshes) {
-        const cId = getCanonicalMuscleIdForMesh(mesh.name, mesh.userData?.group);
-        if (cId === currentInspectedId) {
-          activeInspectedGroup = mesh.userData?.group;
-          break;
-        }
-      }
-    }
-
-    muscleMeshes.forEach((mesh) => {
-      const g = mesh.userData?.group;
-      const cId = getCanonicalMuscleIdForMesh(mesh.name, g);
-
-      if (currentInspectedId) {
-        // Highlighting active inspected group
-        if (g === activeInspectedGroup || cId === currentInspectedId) {
-          mesh.material.color.setHex(PRIMARY_HIGHLIGHT);
-          mesh.material.opacity = 1.0;
-          mesh.material.transparent = false;
-          mesh.material.emissive.setHex(0x283800);
-        } else {
-          mesh.material.color.setHex(MUTED_COLOR);
-          mesh.material.opacity = 0.35;
-          mesh.material.transparent = true;
-          mesh.material.emissive.setHex(0x000000);
-        }
-      } else if (isTrainedDay && currentHeatmapData.muscles[cId]) {
-        // Active trained day - color by heatmap intensity
-        const mInfo = currentHeatmapData.muscles[cId];
-        const hex = parseInt(mInfo.color.replace("#", "0x"), 16);
-        mesh.material.color.setHex(hex);
-        mesh.material.opacity = 1.0;
-        mesh.material.transparent = false;
-        mesh.material.emissive.setHex(0x000000);
-      } else {
-        // Default unexercised/neutral anatomy appearance
-        mesh.material.color.setHex(baseColor);
-        mesh.material.opacity = 1.0;
-        mesh.material.transparent = false;
-        mesh.material.emissive.setHex(0x000000);
-      }
+  function recolorMuscles(options = {}) {
+    const { immediate = false, duration = 300 } = options;
+    transitionController.transition({
+      heatmapData: currentHeatmapData,
+      inspectedMuscleId: currentInspectedId,
+      presentationMode,
+      immediate,
+      duration
     });
   }
+
+  await loadModels();
 
   // 8. Presentation Mode & Split Control
   function setPresentationMode(mode) {
@@ -439,7 +950,7 @@ export async function createAnatomy3DViewer(container, options = {}) {
       }
     }
 
-    recolorMuscles();
+    recolorMuscles({ immediate: true });
   }
 
   function setSplitMode(mode) {
@@ -479,7 +990,8 @@ export async function createAnatomy3DViewer(container, options = {}) {
       camera.position.set(0, 1.05, 2.7);
       controls.target.set(0, 0.92, 0);
       currentInspectedId = null;
-      recolorMuscles();
+      pulseController.cancel();
+      recolorMuscles({ immediate: true });
       if (onMuscleSelect) onMuscleSelect(null);
     }
     controls.update();
@@ -517,7 +1029,7 @@ export async function createAnatomy3DViewer(container, options = {}) {
         const cId = getCanonicalMuscleIdForMesh(mesh.name, group);
 
         currentInspectedId = cId;
-        recolorMuscles();
+        recolorMuscles({ immediate: true });
 
         if (onMuscleSelect) {
           onMuscleSelect({
@@ -535,7 +1047,7 @@ export async function createAnatomy3DViewer(container, options = {}) {
 
     // Deselect if background clicked
     currentInspectedId = null;
-    recolorMuscles();
+    recolorMuscles({ immediate: true });
     if (onMuscleSelect) onMuscleSelect(null);
   }
 
@@ -587,23 +1099,64 @@ export async function createAnatomy3DViewer(container, options = {}) {
 
   window.addEventListener("resize", onResize);
 
+  let lastPulseEvent = null;
+
   // Return public controller interface
-  return {
+  const viewerController = {
     supported: true,
-    updateState({ heatmapData: nextHeatmap, inspectedMuscleId: nextInspectedId }) {
-      currentHeatmapData = nextHeatmap !== undefined ? nextHeatmap : currentHeatmapData;
+    getCameraSnapshot() {
+      return {
+        position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+        rotation: { x: camera.rotation.x, y: camera.rotation.y, z: camera.rotation.z },
+        zoom: camera.zoom
+      };
+    },
+    getPresentationMode: () => presentationMode,
+    triggerActivationPulse(canonicalIds) {
+      if (prefersReducedMotion()) return;
+      if (Array.isArray(canonicalIds) && canonicalIds.length > 0) {
+        lastPulseEvent = { timestamp: performance.now(), ids: [...canonicalIds] };
+        pulseController.trigger(canonicalIds);
+      }
+    },
+    getLastTriggeredPulse: () => (lastPulseEvent ? { timestamp: lastPulseEvent.timestamp, ids: [...lastPulseEvent.ids] } : null),
+    updateState({ heatmapData: nextHeatmap, inspectedMuscleId: nextInspectedId, immediate = false, duration = 300, newlyActivatedMuscleIds = null } = {}) {
+      const hasNewHeatmap = nextHeatmap !== undefined;
+      currentHeatmapData = hasNewHeatmap ? nextHeatmap : currentHeatmapData;
       currentInspectedId = nextInspectedId !== undefined ? nextInspectedId : currentInspectedId;
-      recolorMuscles();
+
+      if (hasNewHeatmap) {
+        for (const cId of meshesByCanonical.keys()) {
+          lastSetCounts.set(cId, getSetsFromHeatmap(currentHeatmapData, cId));
+        }
+      }
+
+      recolorMuscles({ immediate, duration });
+
+      if (Array.isArray(newlyActivatedMuscleIds) && newlyActivatedMuscleIds.length > 0 && !prefersReducedMotion()) {
+        pulseController.trigger(newlyActivatedMuscleIds);
+      } else {
+        pulseController.cancel();
+      }
     },
     setPresentationMode,
     setCameraView,
     destroy() {
       if (animId) cancelAnimationFrame(animId);
+      transitionController.destroy();
+      pulseController.destroy();
       window.removeEventListener("resize", onResize);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       controls.dispose();
       renderer.dispose();
+      try { delete container.__a3d_viewer; } catch (_) {}
       container.innerHTML = "";
     }
   };
+
+  try {
+    container.__a3d_viewer = viewerController;
+  } catch (_) {}
+
+  return viewerController;
 }

@@ -45,4 +45,30 @@ export function evaluateWaterProgress(waterLogs = {}, date, targetMl = 2500) {
   return { currentMl, targetMl: target, percent, remainingMl };
 }
 
+/**
+ * Formats polite screen-reader accessibility announcement for hydration updates.
+ * @param {number} currentMl
+ * @param {number} targetMl
+ * @returns {string}
+ */
+export function formatWaterAnnouncement(currentMl, targetMl) {
+  const currentFormatted = new Intl.NumberFormat("en-IN").format(Number(currentMl) || 0);
+  const targetFormatted = new Intl.NumberFormat("en-IN").format(Number(targetMl) || 0);
+  return `Water intake: ${currentFormatted} of ${targetFormatted} milliliters.`;
+}
+
+/**
+ * Determines whether a water intake update represents a genuine change requiring an announcement.
+ * Prevents redundant announcements on no-op actions (e.g. subtracting when intake is already 0 ml).
+ * @param {number} prevMl
+ * @param {number} nextMl
+ * @param {number} delta
+ * @returns {boolean}
+ */
+export function shouldAnnounceWaterUpdate(prevMl, nextMl, delta) {
+  return Number(delta) !== 0 && Number(prevMl) !== Number(nextMl);
+}
+
+
+
 

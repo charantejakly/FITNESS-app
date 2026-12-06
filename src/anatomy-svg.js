@@ -255,3 +255,49 @@ export function renderPosteriorSvg(muscleColorMap = {}, options = {}) {
     ${muscleGroupsHtml}
   </svg>`;
 }
+
+/**
+ * Update an existing anatomical SVG element in place.
+ * Updates muscle group classes, aria-labels, and child path fills and fill-opacities
+ * allowing continuous CSS transitions across Training date updates.
+ *
+ * @param {Element|string} svgTarget - The SVG DOM element or selector
+ * @param {Object} muscleColorMap - Map of canonical muscle IDs to color/set info
+ * @param {Object} options - Options including selectedMuscle
+ * @returns {Element|null} The updated SVG element
+ */
+export function updateAnatomySvg(svgTarget, muscleColorMap = {}, options = {}) {
+  const svgEl = typeof svgTarget === "string" ? document.querySelector(svgTarget) : svgTarget;
+  if (!svgEl) return null;
+
+  const selectedMuscle = options.selectedMuscle || null;
+  const groups = svgEl.querySelectorAll ? svgEl.querySelectorAll("[data-muscle]") : [];
+
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    const id = group.dataset ? group.dataset.muscle : group.getAttribute("data-muscle");
+    if (!id) continue;
+
+    const c = getColor(muscleColorMap, id);
+    const isSelected = selectedMuscle === id;
+    const isTrained = c !== DEFAULT_GREY;
+    const opacity = isTrained ? "0.62" : "0.08";
+    const fill = isTrained ? c : "#6e7b73";
+
+    const cls = isSelected
+      ? (isTrained ? "muscle-group is-selected is-trained" : "muscle-group is-selected")
+      : (isTrained ? "muscle-group is-trained" : "muscle-group");
+
+    group.setAttribute("class", cls);
+    group.setAttribute("aria-label", getAria(muscleColorMap, id));
+
+    const paths = group.querySelectorAll ? group.querySelectorAll(".muscle-path") : [];
+    for (let j = 0; j < paths.length; j++) {
+      const path = paths[j];
+      path.setAttribute("fill", fill);
+      path.setAttribute("fill-opacity", opacity);
+    }
+  }
+
+  return svgEl;
+}

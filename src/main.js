@@ -1,4 +1,5 @@
 import {
+  CURRENT_SCHEMA_VERSION,
   loadData,
   saveData,
   uid,
@@ -13,10 +14,29 @@ import {
   validateBackup,
   mergeData,
   blankData,
-  DEFAULT_PROFILE
+  DEFAULT_PROFILE,
+  normalizeMeasurement,
+  getStorageStatus,
+  getRawStoredData,
+  getQuarantinedData,
+  clearQuarantinedData,
+  createRecoverySnapshot,
+  getRecoverySnapshot,
+  getRecoverySnapshots,
+  restoreRecoverySnapshot,
+  discardCorruptedDataAndReset
 } from "./store.js";
 import { estimateFood, calculateScaledNutrition } from "./food-estimator.js";
-import { saveAttachment, getAttachment, deleteAttachment } from "./idb.js";
+import {
+  saveAttachment,
+  getAttachment,
+  deleteAttachment,
+  getAllAttachments,
+  importAttachments,
+  countAttachmentReferences,
+  deleteAttachmentIfUnreferenced,
+  getAttachmentDiagnostics
+} from "./idb.js";
 import {
   CANONICAL_CATALOG,
   CANONICAL_MUSCLES,
@@ -33,7 +53,7 @@ import {
   validateHeatmapThresholds,
   calculateDailyHeatmap
 } from "./heatmap.js";
-import { renderAnteriorSvg, renderPosteriorSvg } from "./anatomy-svg.js";
+import { renderAnteriorSvg, renderPosteriorSvg, updateAnatomySvg } from "./anatomy-svg.js";
 import {
   DEFAULT_RECOVERY_HOURS,
   validateRecoveryHours,
@@ -41,7 +61,7 @@ import {
   calculateMuscleRecovery,
   calculateAllMuscleRecovery
 } from "./recovery.js";
-import { createAnatomy3DViewer, isWebGLAvailable } from "./anatomy-3d.js";
+import { createAnatomy3DViewer, isWebGLAvailable, evaluateWorkoutSaveActivation } from "./anatomy-3d.js";
 import { requestWakeLock, releaseWakeLock } from "./wakelock.js";
 import { playRestCompleteChime, vibrate, beep } from "./sound.js";
 import { estimate1RM, bestSet1RM, e1rmSeries, best1RM, is1RMRecord } from "./onerm.js";
@@ -55,8 +75,20 @@ import { computeWeightTrend, forecastWeightGoal, healthyWeightSpan } from "./wei
 import {
   calculateWaterTarget,
   updateWaterIntake,
-  evaluateWaterProgress
+  evaluateWaterProgress,
+  formatWaterAnnouncement,
+  shouldAnnounceWaterUpdate
 } from "./habits.js";
+import {
+  calculateRingMetrics,
+  animateCalorieRing,
+  cancelCalorieAnimation
+} from "./calorie-ring.js";
+import {
+  navButton,
+  updateBottomNavInPlace,
+  shouldPreserveBottomNav
+} from "./navigation.js";
 
 let data = loadData();
 let activeDate = localDate();
@@ -65,6 +97,9 @@ let editId = null;
 let editMeasurementId = null;
 let editWorkoutId = null;
 let pendingPhotoData = null; // temporary dataUrl or blob for current entry form
+let lastSaveError = null;
+let lastCalorieRingState = { date: null, view: null, percent: 0, value: 0 };
+let activeCalorieAnim = null;
 
 // Phase 1 Training Editor & Modal State
 let editingWorkoutSession = null;
@@ -122,6 +157,58 @@ let heatmapAnatomyView = "anterior"; // "anterior" | "posterior"
 let inspectedMuscleId = initialParams?.get("inspect") || null;
 let previousRenderedView = null;
 
+// Transient workout activation event (in-memory only, never persisted)
+let pendingActivationEvent = null;
+
+export function getPendingActivationEvent() {
+  return pendingActivationEvent;
+}
+
+export function setPendingActivationEvent(event) {
+  pendingActivationEvent = event;
+}
+
+export function clearPendingActivationEvent() {
+  pendingActivationEvent = null;
+}
+
+/**
+ * Calculates raw, unfiltered set counts for all canonical muscles on a specific date.
+ * Unfiltered ("all") is always used for activation detection so switching between
+ * "Hard Sets" and "All Sets" can never generate an activation pulse.
+ */
+export function calculateUnfilteredMuscleSets(workouts, date) {
+  const sessions = (workouts || []).filter((w) => w && w.date === date);
+  const heatmap = calculateDailyHeatmap(sessions, DEFAULT_HEATMAP_THRESHOLDS, "all");
+  const setMap = new Map();
+  for (const item of CANONICAL_CATALOG) {
+    const s = (heatmap && heatmap.muscles && heatmap.muscles[item.id]) ? heatmap.muscles[item.id].sets : 0;
+    setMap.set(item.id, typeof s === "number" && !isNaN(s) ? s : 0);
+  }
+  return setMap;
+}
+
+/**
+ * Consumes the pending activation event if activeDate matches the event date.
+ * Guarantees one-time execution and prevents replay.
+ */
+export function consumePendingActivationEvent() {
+  if (!pendingActivationEvent) return;
+  if (pendingActivationEvent.consumed) {
+    pendingActivationEvent = null;
+    return;
+  }
+  if (activeDate !== pendingActivationEvent.date) {
+    return;
+  }
+  const muscleIds = pendingActivationEvent.muscleIds;
+  pendingActivationEvent.consumed = true;
+  pendingActivationEvent = null;
+  if (active3DViewer && typeof active3DViewer.triggerActivationPulse === "function" && Array.isArray(muscleIds) && muscleIds.length > 0) {
+    active3DViewer.triggerActivationPulse(muscleIds);
+  }
+}
+
 if (initialParams?.get("view")) {
   activeView = initialParams.get("view");
 }
@@ -134,22 +221,252 @@ let progressMetric = "calories"; // "calories" | "protein" | "sets" | "minutes"
 let progressRange = 7; // 7 | 14 | 30
 let selectedProgressDate = null;
 
-const app = document.querySelector("#app");
+const app = typeof document !== "undefined" ? document.querySelector("#app") : null;
 const number = (value) => Number(value || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const esc = (value = "") =>
   String(value).replace(/[&<>'"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c]));
 const dateLabel = (date) =>
   new Intl.DateTimeFormat("en-IN", { weekday: "short", day: "numeric", month: "short" }).format(new Date(`${date}T12:00:00`));
 
-function persist() {
-  saveData(data);
+function cloneAppData(obj) {
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(obj);
+    } catch {
+      // fall back to JSON clone
+    }
+  }
+  return JSON.parse(JSON.stringify(obj));
 }
 
-function navButton(view, icon, label) {
-  return `<button class="nav-item ${activeView === view ? "is-active" : ""}" data-nav="${view}" aria-label="${label}">
-    <span>${icon}</span>
-    <small>${label}</small>
-  </button>`;
+function formatStorageErrorMessage(err, actionLabel = "save changes") {
+  const msg = err?.message || String(err);
+  if (err?.name === "QuotaExceededError" || /quota/i.test(msg)) {
+    return `Browser local storage quota exceeded while trying to ${actionLabel}. Existing saved data and meal photos were NOT cleared. Please export a backup and free browser storage.`;
+  }
+  return `Unable to ${actionLabel}: ${msg}`;
+}
+
+export function commitDataUpdate(nextOrMutator, { force = false, actionLabel = "save changes", suppressAlert = false } = {}) {
+  const prevData = cloneAppData(data);
+  try {
+    const candidate = typeof nextOrMutator === "function"
+      ? nextOrMutator(cloneAppData(data))
+      : cloneAppData(nextOrMutator);
+    const saved = saveData(candidate, { force });
+    data = saved;
+    lastSaveError = null;
+    return { success: true, data: saved };
+  } catch (err) {
+    data = prevData;
+    lastSaveError = formatStorageErrorMessage(err, actionLabel);
+    if (!suppressAlert && typeof alert === "function") {
+      alert(lastSaveError);
+    }
+    updateStorageBannerInPlace();
+    return { success: false, error: err, message: lastSaveError };
+  }
+}
+
+function persist(opts = {}) {
+  return commitDataUpdate(data, opts);
+}
+
+export function storageRecoveryBannerHtml() {
+  const st = getStorageStatus();
+  const snapshot = getRecoverySnapshot();
+  const banners = [];
+
+  if (st.isCorrupted) {
+    banners.push(`<section id="storage-recovery-banner" class="data-card danger" role="alert" style="margin:12px 16px 0; border:2px solid var(--red); background:#fff6f5;">
+      <p class="eyebrow" style="color:var(--red);">STORAGE RECOVERY MODE</p>
+      <h2 style="margin-bottom:6px; font-size:18px;">Existing local data could not be loaded safely</h2>
+      <p style="margin-bottom:10px; font-size:13px;">Reason: ${esc(st.error || "Unknown storage error")}. Your original raw data has been preserved without overwriting it. Ordinary saves are locked until you select a recovery option. Meal photos in IndexedDB are untouched.</p>
+      <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <button type="button" class="button primary small-button" id="btn-export-corrupt-raw">Export Raw Data</button>
+        ${snapshot ? `<button type="button" class="button ghost small-button" id="btn-restore-snapshot">Restore Snapshot (${esc(snapshot.reason)})</button>` : ""}
+        <button type="button" class="button ghost small-button" data-nav="data">Restore Backup File</button>
+        <button type="button" class="button danger-button small-button" id="btn-discard-corrupt-reset">Discard & Start Fresh</button>
+      </div>
+    </section>`);
+  } else if (st.isUnsupportedFuture) {
+    banners.push(`<section id="storage-recovery-banner" class="data-card danger" role="alert" style="margin:12px 16px 0; border:2px solid var(--red); background:#fff6f5;">
+      <p class="eyebrow" style="color:var(--red);">UNSUPPORTED SCHEMA VERSION</p>
+      <h2 style="margin-bottom:6px; font-size:18px;">Stored data uses newer schema v${esc(String(st.futureVersion))}</h2>
+      <p style="margin-bottom:10px; font-size:13px;">This app version supports up to v${CURRENT_SCHEMA_VERSION}. Writes are locked so newer data is never overwritten or downgraded.</p>
+      <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <button type="button" class="button primary small-button" id="btn-export-corrupt-raw">Export Raw Data</button>
+      </div>
+    </section>`);
+  } else if (st.isStorageUnavailable) {
+    banners.push(`<section id="storage-recovery-banner" class="data-card danger" role="alert" style="margin:12px 16px 0; border:2px solid var(--red); background:#fff6f5;">
+      <p class="eyebrow" style="color:var(--red);">STORAGE UNAVAILABLE</p>
+      <h2 style="margin-bottom:6px; font-size:18px;">Browser local storage is restricted</h2>
+      <p style="margin-bottom:0; font-size:13px;">LocalStorage cannot be accessed (${esc(st.error || "Access denied")}). Changes made in this session will not be persisted on reload.</p>
+    </section>`);
+  }
+
+  if (lastSaveError && !st.isCorrupted) {
+    banners.push(`<section id="storage-save-error-banner" class="data-card danger" role="alert" style="margin:12px 16px 0; border:2px solid var(--red); background:#fff6f5;">
+      <p class="eyebrow" style="color:var(--red);">SAVE FAILED</p>
+      <p style="margin-bottom:8px; font-size:13px;">${esc(lastSaveError)}</p>
+      <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <button type="button" class="button primary small-button" data-export="json">Export JSON Backup</button>
+        <button type="button" class="button ghost small-button" id="btn-dismiss-save-error">Dismiss</button>
+      </div>
+    </section>`);
+  }
+
+  return banners.join("");
+}
+
+function updateStorageBannerInPlace() {
+  if (typeof document === "undefined") return;
+  const host = document.querySelector("#storage-status-banner");
+  if (host) {
+    host.innerHTML = storageRecoveryBannerHtml();
+  }
+}
+
+export function getAppData() {
+  return data;
+}
+
+export function setAppData(nextData) {
+  data = nextData;
+}
+
+export function getLastSaveError() {
+  return lastSaveError;
+}
+
+export function clearLastSaveError() {
+  lastSaveError = null;
+}
+
+export { navButton, updateBottomNavInPlace, shouldPreserveBottomNav };
+
+export function isReducedMotionPreferred() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function triggerScreenEntrance(container) {
+  if (!container) return;
+
+  if (typeof container._screenAnimCleanup === "function") {
+    container._screenAnimCleanup();
+    container._screenAnimCleanup = null;
+  }
+
+  if (isReducedMotionPreferred()) {
+    if (container.classList && typeof container.classList.remove === "function") {
+      container.classList.remove("screen-entering");
+    }
+    return;
+  }
+
+  if (container.classList && typeof container.classList.remove === "function") {
+    container.classList.remove("screen-entering");
+  }
+
+  if (typeof container.offsetWidth === "number") {
+    void container.offsetWidth;
+  }
+
+  if (container.classList && typeof container.classList.add === "function") {
+    container.classList.add("screen-entering");
+  }
+
+  let timerId = null;
+  const onEnd = (event) => {
+    if (!event || event.target === container) {
+      cleanup();
+    }
+  };
+
+  const cleanup = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (typeof container.removeEventListener === "function") {
+      container.removeEventListener("animationend", onEnd);
+      container.removeEventListener("animationcancel", onEnd);
+    }
+    if (container.classList && typeof container.classList.remove === "function") {
+      container.classList.remove("screen-entering");
+    }
+    if (container._screenAnimCleanup === cleanup) {
+      container._screenAnimCleanup = null;
+    }
+  };
+
+  timerId = setTimeout(cleanup, 180);
+
+  container._screenAnimCleanup = cleanup;
+  if (typeof container.addEventListener === "function") {
+    container.addEventListener("animationend", onEnd);
+    container.addEventListener("animationcancel", onEnd);
+  }
+}
+
+export function getActiveView() {
+  return activeView;
+}
+
+export function setActiveView(view) {
+  activeView = view;
+}
+
+export function getPreviousRenderedView() {
+  return previousRenderedView;
+}
+
+export function setPreviousRenderedView(view) {
+  previousRenderedView = view;
+}
+
+export function executeLayout() {
+  layout();
+}
+
+export function getActive3DViewer() {
+  return active3DViewer;
+}
+
+export function setActive3DViewer(viewer) {
+  active3DViewer = viewer;
+}
+
+export function getEditingWorkoutSession() {
+  return editingWorkoutSession;
+}
+
+export function setEditingWorkoutSession(session) {
+  editingWorkoutSession = session;
+}
+
+export function getLastCalorieRingState() {
+  return lastCalorieRingState;
+}
+
+export function setLastCalorieRingState(state) {
+  lastCalorieRingState = state;
+}
+
+export function getActiveCalorieAnim() {
+  return activeCalorieAnim;
+}
+
+export function getAnatomyDisplayMode() {
+  return anatomyDisplayMode;
+}
+
+export function setAnatomyDisplayMode(mode) {
+  anatomyDisplayMode = mode;
 }
 
 function empty(title, copy, action, target, actionType = null) {
@@ -183,6 +500,10 @@ function todayView() {
   const calTarget = targetCalories(data.profile);
   const remaining = calTarget - totals.calories;
   const isCompleted = data.completedDays.includes(activeDate);
+  const ringMetrics = calculateRingMetrics({
+    totalsCalories: totals.calories,
+    targetCalories: calTarget
+  });
 
   return `<main class="screen">
     <header class="topbar">
@@ -202,10 +523,10 @@ function todayView() {
     </section>
 
     <section class="cal-card">
-      <div class="ring" style="--progress:${calTarget ? Math.min(100, (totals.calories / calTarget) * 100) : 0}%">
+      <div class="ring ${ringMetrics.isOver ? "is-over" : ""}" id="calorie-ring" style="--progress:${ringMetrics.targetPercent}%">
         <div>
-          <strong>${number(Math.abs(remaining))}</strong>
-          <span>${calTarget ? (remaining >= 0 ? "kcal remaining" : "kcal over") : "kcal logged"}</span>
+          <strong id="calorie-ring-number">${number(ringMetrics.displayNumber)}</strong>
+          <span id="calorie-ring-label">${ringMetrics.displayLabel}</span>
         </div>
       </div>
       <div class="cal-meta">
@@ -236,21 +557,32 @@ function todayView() {
     ${(() => {
       const waterTarget = calculateWaterTarget(data.profile.weight);
       const water = evaluateWaterProgress(data.waterLogs, activeDate, waterTarget);
+      const isGoalReached = water.percent >= 100;
       return `
-        <section class="habit-card" aria-label="Daily Hydration Tracker">
-          <div style="display:flex; align-items:center; gap:10px;">
-            <span style="font-size:24px;">💧</span>
-            <div>
-              <span style="font-size:10px; font-weight:700; text-transform:uppercase; color:var(--muted); display:block;">HYDRATION (${water.percent}%)</span>
-              <strong style="font-size:15px;">${number(water.currentMl)} / ${number(water.targetMl)} <small>ml</small></strong>
-              <small style="display:block; color:var(--muted); font-size:10px;">Target: 35ml/kg · ${water.remainingMl > 0 ? `${number(water.remainingMl)} ml left` : "Daily goal reached! ✓"}</small>
+        <section class="habit-card hydration-card" id="hydration-card" aria-label="Daily Hydration Tracker">
+          <div class="hydration-main">
+            <div class="hydration-meta">
+              <span class="hydration-icon" aria-hidden="true">💧</span>
+              <div>
+                <span class="hydration-label" id="hydration-pct-label">HYDRATION (${water.percent}%)</span>
+                <strong class="hydration-value" id="hydration-val-label">${number(water.currentMl)} / ${number(water.targetMl)} <small>ml</small></strong>
+                <small class="hydration-sub" id="hydration-sub-label">Target: 35ml/kg · ${water.remainingMl > 0 ? `${number(water.remainingMl)} ml left` : "Daily goal reached! ✓"}</small>
+              </div>
+            </div>
+            <div class="hydration-actions">
+              <button type="button" class="button ghost small-button" data-water-add="250" aria-label="Add 250ml">+250ml</button>
+              <button type="button" class="button ghost small-button" data-water-add="500" aria-label="Add 500ml">+500ml</button>
+              <button type="button" class="button ghost small-button" data-water-add="-250" aria-label="Subtract 250ml">-250ml</button>
             </div>
           </div>
-          <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
-            <button type="button" class="button ghost small-button" data-water-add="250">+250ml</button>
-            <button type="button" class="button ghost small-button" data-water-add="500">+500ml</button>
-            <button type="button" class="button ghost small-button" data-water-add="-250">-250ml</button>
+          <div class="hydration-gauge ${isGoalReached ? "is-completed" : ""}" id="hydration-gauge" role="progressbar" aria-valuenow="${water.percent}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${number(water.currentMl)} of ${number(water.targetMl)} ml" aria-label="Hydration progress: ${water.percent}%">
+            <div class="hydration-fill" id="hydration-fill" style="width: ${water.percent}%;">
+              <div class="hydration-wave" aria-hidden="true"></div>
+              <div class="hydration-crest" aria-hidden="true"></div>
+            </div>
+            <div class="hydration-ripple" id="hydration-ripple" aria-hidden="true"></div>
           </div>
+          <div class="hydration-announcer" id="hydration-announcer" aria-live="polite" aria-atomic="true"></div>
         </section>
       `;
     })()}
@@ -262,10 +594,9 @@ function todayView() {
       </div>
     </section>
 
-    ${
-      entries.length
-        ? `<div class="meal-list">${entries.map(foodCard).join("")}</div>`
-        : empty("Nothing logged yet", "Add food when you eat. This tracker never assumes a meal or fills in data for you.", "Log food", "food")
+    ${entries.length
+      ? `<div class="meal-list">${entries.map(foodCard).join("")}</div>`
+      : empty("Nothing logged yet", "Add food when you eat. This tracker never assumes a meal or fills in data for you.", "Log food", "food")
     }
   </main>`;
 }
@@ -275,8 +606,8 @@ function foodCard(entry) {
   const portionInfo = entry.amount && entry.quantityUnit
     ? ` · ${entry.amount} ${entry.quantityUnit.replace("(s)", entry.amount === 1 ? "" : "s")}`
     : entry.amountMl
-    ? ` · ${entry.amountMl} ml`
-    : "";
+      ? ` · ${entry.amountMl} ml`
+      : "";
   return `<article class="food-card" data-entry-id="${entry.id}">
     <div class="food-icon" id="food-icon-${entry.id}">
       ${photoId ? `<img src="" id="photo-thumb-${entry.id}" alt="Food thumbnail" />` : "≈"}
@@ -320,16 +651,15 @@ function estimatePreviewHtml(estimate, amount = "") {
 
   const presets = estimate.quantityUnit ? getAmountPresets(estimate.quantityUnit) : [];
   const step = estimate.quantityUnit === "ml" ? "10" : "0.5";
-  const min = estimate.quantityUnit === "ml" ? "10" : "0.25";
+  const min = estimate.quantityUnit === "ml" ? "10" : "0.5";
 
   return `<section class="estimate-card" aria-live="polite">
     <div class="estimate-card-header">
       <p class="eyebrow">ESTIMATED NUTRITION</p>
       ${estimate.quantityUnit ? `<span class="unit-badge">${esc(estimate.unitItemName || "portion")}: ${esc(estimate.quantityUnit)}</span>` : ""}
     </div>
-    ${
-      estimate.quantityUnit
-        ? `<div class="amount-field-container">
+    ${estimate.quantityUnit
+      ? `<div class="amount-field-container">
             <label class="amount-field" for="food-amount">
               <span class="amount-field-label">Portion / Amount consumed (${esc(estimate.unitItemName || "item")}):</span>
               <div class="amount-input-row">
@@ -339,17 +669,17 @@ function estimatePreviewHtml(estimate, amount = "") {
             </label>
             <div class="amount-stepper-presets" role="group" aria-label="Quick portion presets">
               ${presets
-                .map((p) => {
-                  const label = estimate.quantityUnit === "ml"
-                    ? `${p} ml`
-                    : `${p} ${estimate.quantityUnit.replace("(s)", p === 1 ? "" : "s")}`;
-                  const isActive = Math.abs(qty - p) < 0.001 ? " active" : "";
-                  return `<button type="button" class="amount-chip${isActive}" data-set-amount="${p}">${label}</button>`;
-                })
-                .join("")}
+        .map((p) => {
+          const label = estimate.quantityUnit === "ml"
+            ? `${p} ml`
+            : `${p} ${estimate.quantityUnit.replace("(s)", p === 1 ? "" : "s")}`;
+          const isActive = Math.abs(qty - p) < 0.001 ? " active" : "";
+          return `<button type="button" class="amount-chip${isActive}" data-set-amount="${p}">${label}</button>`;
+        })
+        .join("")}
             </div>
           </div>`
-        : ""
+      : ""
     }
     <div id="estimate-values">
       <strong>${number(values.calories)} <small>kcal</small></strong>
@@ -506,25 +836,23 @@ function profileView() {
         </select>
       </label>
 
-      ${
-        bmr
-          ? `<div class="calc">
+      ${bmr
+      ? `<div class="calc">
               <span>BMR <b>${number(bmr)} kcal</b></span>
               <span>Estimated TDEE <b>${number(tdee)} kcal</b></span>
             </div>`
-          : ""
-      }
+      : ""
+    }
 
-      ${
-        p.height
-          ? (() => {
-              const span = healthyWeightSpan(p.height);
-              return `<div class="boundary-note" style="margin:4px 0 12px; font-size:11px;">
+      ${p.height
+      ? (() => {
+        const span = healthyWeightSpan(p.height);
+        return `<div class="boundary-note" style="margin:4px 0 12px; font-size:11px;">
                 <strong>WHO Healthy Weight Span for ${p.height} cm:</strong> ${span.minKg} – ${span.maxKg} kg (Midpoint: ${span.midpointKg} kg · BMI 18.5–24.9)
               </div>`;
-            })()
-          : ""
-      }
+      })()
+      : ""
+    }
 
       <div class="two">
         <label>Daily calorie target
@@ -769,13 +1097,13 @@ function progressView() {
   // Top muscles tags
   const topMusclesHtml = analytics.topMuscles.length
     ? analytics.topMuscles
-        .slice(0, 5)
-        .map((m) => {
-          const cat = CANONICAL_CATALOG.find((c) => c.id === m.id);
-          const name = cat ? cat.name : m.id;
-          return `<span class="tag-badge">${esc(name)}: <strong>${m.sets} sets</strong></span>`;
-        })
-        .join("")
+      .slice(0, 5)
+      .map((m) => {
+        const cat = CANONICAL_CATALOG.find((c) => c.id === m.id);
+        const name = cat ? cat.name : m.id;
+        return `<span class="tag-badge">${esc(name)}: <strong>${m.sets} sets</strong></span>`;
+      })
+      .join("")
     : `<span style="font-size:11px; color:var(--muted);">No lifting sets recorded in this period.</span>`;
 
   return `<main class="screen">
@@ -817,32 +1145,30 @@ function progressView() {
       </div>
 
       <div class="chart-wrapper">
-        ${
-          progressMetric === "1rm"
-            ? (() => {
-                const allRecordedExercises = Array.from(
-                  new Set(
-                    data.workouts.flatMap((w) => (w.exercises || []).map((e) => e.name).filter(Boolean))
-                  )
-                ).sort();
+        ${progressMetric === "1rm"
+      ? (() => {
+        const allRecordedExercises = Array.from(
+          new Set(
+            data.workouts.flatMap((w) => (w.exercises || []).map((e) => e.name).filter(Boolean))
+          )
+        ).sort();
 
-                if (!selected1RMExercise && allRecordedExercises.length > 0) {
-                  selected1RMExercise = allRecordedExercises[0];
-                }
+        if (!selected1RMExercise && allRecordedExercises.length > 0) {
+          selected1RMExercise = allRecordedExercises[0];
+        }
 
-                const series1RM = selected1RMExercise ? e1rmSeries(data.workouts, selected1RMExercise) : [];
-                const allTimeBest = selected1RMExercise ? best1RM(data.workouts, selected1RMExercise) : null;
+        const series1RM = selected1RMExercise ? e1rmSeries(data.workouts, selected1RMExercise) : [];
+        const allTimeBest = selected1RMExercise ? best1RM(data.workouts, selected1RMExercise) : null;
 
-                return `
+        return `
                   <div style="margin-bottom:12px;">
                     <label style="font-size:11px; font-weight:700; color:var(--muted); display:block; margin-bottom:4px;">SELECT EXERCISE FOR 1RM STRENGTH CURVE:</label>
                     <select id="select-1rm-ex" style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:var(--paper); font-size:13px; font-weight:600;">
                       ${allRecordedExercises.length ? allRecordedExercises.map((name) => `<option value="${esc(name)}" ${name === selected1RMExercise ? "selected" : ""}>${esc(name)}</option>`).join("") : `<option value="">No weighted exercises recorded yet</option>`}
                     </select>
                   </div>
-                  ${
-                    allTimeBest
-                      ? `<div class="day-inspect-card" style="margin-bottom:12px; border-color:#3e8879;">
+                  ${allTimeBest
+            ? `<div class="day-inspect-card" style="margin-bottom:12px; border-color:#3e8879;">
                           <div style="display:flex; justify-content:space-between; align-items:center;">
                             <div>
                               <span style="font-size:10px; text-transform:uppercase; color:var(--muted); font-weight:700;">ALL-TIME 1RM RECORD</span>
@@ -852,19 +1178,18 @@ function progressView() {
                           </div>
                           <small style="color:var(--muted); display:block; margin-top:4px;">Achieved on ${dateLabel(allTimeBest.date)} (Epley formula: w × (1 + r/30))</small>
                         </div>`
-                      : ""
-                  }
-                  ${
-                    series1RM.length
-                      ? (() => {
-                          const max1rm = Math.max(...series1RM.map((s) => s.est), 10);
-                          const series1RMBars = series1RM.slice(-10).map((p, index, arr) => {
-                            const heightPct = Math.min(100, Math.max(12, Math.round((p.est / max1rm) * 100)));
-                            const pDateObj = new Date(`${p.date}T12:00:00`);
-                            const pDateStr = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" }).format(pDateObj);
-                            const edgeClass = index === 0 ? " edge-first" : index === arr.length - 1 ? " edge-last" : "";
+            : ""
+          }
+                  ${series1RM.length
+            ? (() => {
+              const max1rm = Math.max(...series1RM.map((s) => s.est), 10);
+              const series1RMBars = series1RM.slice(-10).map((p, index, arr) => {
+                const heightPct = Math.min(100, Math.max(12, Math.round((p.est / max1rm) * 100)));
+                const pDateObj = new Date(`${p.date}T12:00:00`);
+                const pDateStr = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" }).format(pDateObj);
+                const edgeClass = index === 0 ? " edge-first" : index === arr.length - 1 ? " edge-last" : "";
 
-                            return `
+                return `
                               <div class="day-bar bklit-day-bar${edgeClass}" style="flex:1;">
                                 <div class="bklit-tooltip" role="tooltip">
                                   <div class="bklit-tooltip-header">${esc(selected1RMExercise)} · ${dateLabel(p.date)}</div>
@@ -889,9 +1214,9 @@ function progressView() {
                                 </div>
                               </div>
                             `;
-                          }).join("");
+              }).join("");
 
-                          return `
+              return `
                             <div class="bklit-grid" aria-hidden="true">
                               <div class="bklit-grid-line" style="bottom: 100%;"><span class="bklit-grid-val">${formatGridVal(max1rm)}</span></div>
                               <div class="bklit-grid-line" style="bottom: 75%;"><span class="bklit-grid-val">${formatGridVal(max1rm * 0.75)}</span></div>
@@ -903,12 +1228,12 @@ function progressView() {
                               ${series1RMBars}
                             </div>
                           `;
-                        })()
-                      : `<div style="width:100%; text-align:center; padding:30px 10px; color:var(--muted); font-size:12px;">No weighted sets with <= 12 reps for this exercise yet.</div>`
-                  }
+            })()
+            : `<div style="width:100%; text-align:center; padding:30px 10px; color:var(--muted); font-size:12px;">No weighted sets with <= 12 reps for this exercise yet.</div>`
+          }
                 `;
-              })()
-            : `
+      })()
+      : `
               <!-- Bklit Horizontal Grid Lines -->
               <div class="bklit-grid" aria-hidden="true">
                 <div class="bklit-grid-line" style="bottom: 100%;"><span class="bklit-grid-val">${formatGridVal(maxVal)}</span></div>
@@ -924,7 +1249,7 @@ function progressView() {
                 ${dayBars}
               </div>
             `
-        }
+    }
       </div>
 
       <p class="form-help" style="margin-top:6px; font-size:11px; text-align:center;">
@@ -980,33 +1305,33 @@ function progressView() {
         </div>
 
         ${(() => {
-          const trend = computeWeightTrend(data.measurements);
-          if (!trend || trend.length === 0) return "";
-          const latest = trend[trend.length - 1];
-          const forecast = forecastWeightGoal(data.measurements, data.profile.weightTarget);
+      const trend = computeWeightTrend(data.measurements);
+      if (!trend || trend.length === 0) return "";
+      const latest = trend[trend.length - 1];
+      const forecast = forecastWeightGoal(data.measurements, data.profile.weightTarget);
 
-          let forecastHtml = "";
-          if (forecast.status !== "no_data" && forecast.status !== "no_goal") {
-            let statusBadgeClass = "tag-badge";
-            let statusColor = "#3b6b32";
-            let statusBg = "#eaf2e8";
-            let statusText = "On Track";
+      let forecastHtml = "";
+      if (forecast.status !== "no_data" && forecast.status !== "no_goal") {
+        let statusBadgeClass = "tag-badge";
+        let statusColor = "#3b6b32";
+        let statusBg = "#eaf2e8";
+        let statusText = "On Track";
 
-            if (forecast.status === "achieved") {
-              statusText = "✓ Goal Weight Achieved";
-            } else if (forecast.status === "stalled_or_reversed") {
-              statusText = "⚠ Trajectory Stalled / Reversed";
-              statusColor = "#a32d26";
-              statusBg = "#faeae9";
-            } else if (forecast.status === "insufficient_data") {
-              statusText = "Need More Check-ins";
-              statusColor = "#925f12";
-              statusBg = "#fef7e8";
-            } else {
-              statusText = `Projected: ${dateLabel(forecast.forecastDate)} (${forecast.daysRemaining} days)`;
-            }
+        if (forecast.status === "achieved") {
+          statusText = "✓ Goal Weight Achieved";
+        } else if (forecast.status === "stalled_or_reversed") {
+          statusText = "⚠ Trajectory Stalled / Reversed";
+          statusColor = "#a32d26";
+          statusBg = "#faeae9";
+        } else if (forecast.status === "insufficient_data") {
+          statusText = "Need More Check-ins";
+          statusColor = "#925f12";
+          statusBg = "#fef7e8";
+        } else {
+          statusText = `Projected: ${dateLabel(forecast.forecastDate)} (${forecast.daysRemaining} days)`;
+        }
 
-            forecastHtml = `
+        forecastHtml = `
               <div style="margin-top:10px; padding-top:8px; border-top:1px dashed var(--line); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
                 <div>
                   <small style="font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700;">GOAL FORECASTER (${data.profile.weightTarget} kg Target)</small>
@@ -1017,9 +1342,9 @@ function progressView() {
                 <span class="${statusBadgeClass}" style="background:${statusBg}; color:${statusColor}; font-size:11px; font-weight:700;">${statusText}</span>
               </div>
             `;
-          }
+      }
 
-          return `
+      return `
             <div style="margin-top:12px; padding:12px; background:var(--card); border:1px solid var(--line); border-radius:12px;">
               <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
                 <div>
@@ -1034,7 +1359,7 @@ function progressView() {
               ${forecastHtml}
             </div>
           `;
-        })()}
+    })()}
       </div>
     </section>
   </main>`;
@@ -1113,6 +1438,281 @@ function renderInspectCard(mId, heatmapData) {
   `;
 }
 
+/**
+ * Renders status note indicating whether detailed training data exists for a workout date
+ */
+function renderWorkoutStatusNote(sessionsOnActiveDate, heatmapData, date) {
+  const isTrainedDay = heatmapData !== null;
+  if (!isTrainedDay) {
+    const hasAnySession = sessionsOnActiveDate.length > 0;
+    if (hasAnySession) {
+      return `
+        <div class="boundary-note" style="margin:0 0 10px; background:var(--paper); border-color:var(--line); text-align:left; font-size:11px;">
+          <strong>Detailed muscle tracking not recorded for ${dateLabel(date)}</strong>
+          <p style="margin:2px 0 0;">Sessions on this date are general cardio or legacy entries without canonical muscle mappings. Showing neutral base anatomy (0 sets).</p>
+        </div>
+      `;
+    } else {
+      return `
+        <p class="form-help" style="margin:0 0 8px; font-size:11px; text-align:center; color:var(--muted);">
+          No training recorded for ${dateLabel(date)}. Showing base anatomy (0 sets).
+        </p>
+      `;
+    }
+  } else {
+    return `
+      <p class="form-help" style="margin:0 0 8px; font-size:11px; text-align:center;">
+        Tap any muscle region to inspect sets and exercise attributions.
+      </p>
+    `;
+  }
+}
+
+/**
+ * Renders workout sessions list or empty prompt for a workout date
+ */
+function renderWorkoutSessionsList(sessionsOnActiveDate, date) {
+  const list = [...sessionsOnActiveDate].sort((a, b) => (b.time || "").localeCompare(a.time || ""));
+  if (!list.length) {
+    return empty(
+      `No sessions logged for ${dateLabel(date)}`,
+      "Add a record for this day if you want one. Nothing is assumed about your gym plan.",
+      "Add session",
+      "workout_editor",
+      "workout"
+    );
+  }
+
+  return `<div class="workout-list">
+    ${list
+      .map((x) => {
+        const status = x.detailStatus || getWorkoutDetailStatus(x);
+        let badgeHtml = "";
+        if (status === "legacy") {
+          badgeHtml = `<span class="detail-badge badge-legacy">Legacy workout — detailed muscle data unavailable</span>`;
+        } else if (status === "general") {
+          badgeHtml = `<span class="detail-badge badge-general">Detailed muscle data not recorded</span>`;
+        } else if (status === "incomplete") {
+          badgeHtml = `<span class="detail-badge badge-incomplete">Incomplete muscle data</span>`;
+        } else if (status === "detailed") {
+          badgeHtml = `<span class="detail-badge badge-detailed">${detailedBadgeText(x)}</span>`;
+        }
+
+        const lateBadge = x.loggingStatus === "late" ? `<span class="late-badge">Late entry</span>` : "";
+
+        const exerciseSnippet = x.exercises && x.exercises.length
+          ? `<p class="form-help" style="margin-top:6px; font-size:12px; color:var(--ink);">
+              ${x.exercises.map((e) => `<strong>${esc(e.name)}</strong> (${(e.sets || []).filter(isValidSet).length} sets)`).join(" · ")}
+            </p>`
+          : "";
+
+        return `<article>
+          <div class="workout-type">${x.type === "Cardio" ? "↗" : "□"}</div>
+          <div>
+            <div style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">
+              <h3 style="margin:0;">${esc(x.title || "Workout")}</h3>
+              ${lateBadge}
+            </div>
+            <div>${badgeHtml}</div>
+            <p style="margin-top:4px;">
+              ${x.type ? esc(x.type) : "Session"}${x.minutes ? ` · ${x.minutes} min` : ""}${x.distance ? ` · ${x.distance} km` : ""}${x.note ? ` · ${esc(x.note)}` : ""}
+            </p>
+            ${exerciseSnippet}
+            <time>${x.date ? dateLabel(x.date) : "Date unrecorded"}${x.time ? ` at ${x.time}` : ""}</time>
+          </div>
+          <div class="card-actions">
+            <button type="button" data-edit-workout="${x.id}" aria-label="Edit session">Edit</button>
+            <button type="button" data-delete-workout="${x.id}" aria-label="Delete session">×</button>
+          </div>
+        </article>`;
+      })
+      .join("")}
+  </div>`;
+}
+
+/**
+ * Renders recovery tracker cards for all 16 canonical muscles
+ */
+function renderWorkoutRecoveryCardsHtml() {
+  const allRecovery = calculateAllMuscleRecovery(data.workouts, data.recoveryHours, data.recoveryOverrides, new Date());
+
+  return allRecovery.map((item) => {
+    let badgeClass = "badge-unlogged";
+    let badgeText = item.statusLabel;
+
+    if (item.state === "completed" || item.state === "override-completed") {
+      badgeClass = "badge-completed";
+      badgeText = item.isOverridden ? "Override: Completed" : "Window Completed";
+    } else if (item.state === "in-progress" || item.state === "override-in-progress") {
+      badgeClass = "badge-in-progress";
+      badgeText = item.isOverridden ? "Override: In progress" : "In Progress";
+    } else if (item.state === "date-only") {
+      badgeClass = "badge-date-only";
+      badgeText = item.isOverridden ? (item.overrideState === "completed" ? "Override: Completed" : "Override: In progress") : "Date-Only Estimate";
+    } else if (item.state === "invalid-future") {
+      badgeClass = "badge-future";
+      badgeText = "Future timestamp";
+    } else if (item.state === "unlogged") {
+      badgeClass = "badge-unlogged";
+      badgeText = "No primary session";
+    }
+
+    let actionsHtml = "";
+    if (item.hasSession) {
+      if (item.isOverridden) {
+        actionsHtml = `<button type="button" class="button small-button ghost" data-recovery-revert="${item.muscleId}" aria-label="Revert ${esc(item.muscleName)} override">Revert override</button>`;
+      } else {
+        const isCurrentlyCompleted = item.state === "completed";
+        actionsHtml = `
+          <button type="button" class="button small-button ghost" data-recovery-override="${item.muscleId}" data-target-state="${isCurrentlyCompleted ? 'in-progress' : 'completed'}" aria-label="Set ${esc(item.muscleName)} override">
+            ${isCurrentlyCompleted ? 'Override: Mark in progress' : 'Override: Mark complete'}
+          </button>
+        `;
+      }
+    }
+
+    return `
+      <article class="recovery-card" data-muscle-recovery="${item.muscleId}">
+        <div class="recovery-card-head">
+          <div>
+            <h4 class="recovery-card-title">${esc(item.muscleName)}</h4>
+            <span style="font-size:11px; color:var(--muted);">${item.configuredDurationHours}h window</span>
+          </div>
+          <span class="detail-badge ${badgeClass}">${badgeText}</span>
+        </div>
+        <p class="recovery-card-details">${esc(item.details)}</p>
+        ${actionsHtml ? `<div class="recovery-card-actions">${actionsHtml}</div>` : ""}
+      </article>
+    `;
+  }).join("");
+}
+
+/**
+ * Checks whether Training screen can be updated in place without tearing down the DOM
+ */
+function canUpdateWorkoutInPlace() {
+  return activeView === "workouts" && (
+    (anatomyDisplayMode === "3d" && active3DViewer && document.getElementById("anatomy-3d-mount")) ||
+    (anatomyDisplayMode === "2d" && document.querySelector(".anatomy-svg"))
+  );
+}
+
+/**
+ * Updates Training screen in place across date changes preserving mounted 3D canvas and camera,
+ * or interpolating 2D SVG muscle path colors in place.
+ */
+function updateWorkoutDate(newDate) {
+  pendingActivationEvent = null;
+  activeDate = newDate;
+  const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
+  const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+
+  // 1. Update 3D viewer state or 2D SVG paths in place (smooth color transitions)
+  if (active3DViewer && anatomyDisplayMode === "3d" && typeof active3DViewer.updateState === "function") {
+    active3DViewer.updateState({ heatmapData, inspectedMuscleId });
+  } else {
+    const svgEl = document.querySelector(".anatomy-svg");
+    if (svgEl) {
+      updateAnatomySvg(svgEl, heatmapData ? heatmapData.muscles : {}, { selectedMuscle: inspectedMuscleId });
+    }
+  }
+
+  // 2. Update date headings and labels
+  const heatmapTitle = document.getElementById("heatmap-date-title");
+  if (heatmapTitle) heatmapTitle.textContent = dateLabel(activeDate);
+
+  const sessionsEyebrow = document.getElementById("sessions-date-eyebrow");
+  if (sessionsEyebrow) sessionsEyebrow.textContent = `SESSIONS FOR ${dateLabel(activeDate).toUpperCase()}`;
+
+  const sessionsIndicator = document.getElementById("sessions-date-indicator");
+  if (sessionsIndicator) sessionsIndicator.textContent = dateLabel(activeDate);
+
+  const activeDateInput = document.getElementById("active-date");
+  if (activeDateInput) activeDateInput.value = activeDate;
+
+  // 3. Update "Today" buttons visibility
+  const isToday = activeDate === localDate();
+  const heatmapTodayWrap = document.getElementById("heatmap-today-wrap");
+  if (heatmapTodayWrap) {
+    heatmapTodayWrap.innerHTML = !isToday ? `<button type="button" class="text-button" id="btn-heatmap-today" style="font-size:11px; margin-left:4px;">Today</button>` : "";
+  }
+
+  const sessionTodayWrap = document.getElementById("session-today-wrap");
+  if (sessionTodayWrap) {
+    sessionTodayWrap.innerHTML = !isToday ? `<button type="button" class="text-button" id="btn-session-today" data-action="go-today" style="font-size:11px; margin-left:2px;">Today</button>` : "";
+  }
+
+  // 4. Update status note
+  const statusNoteEl = document.getElementById("heatmap-status-note");
+  if (statusNoteEl) {
+    statusNoteEl.innerHTML = renderWorkoutStatusNote(sessionsOnActiveDate, heatmapData, activeDate);
+  }
+
+  // 5. Update inspect card
+  const inspectCardWrap = document.getElementById("inspect-card-wrap");
+  if (inspectCardWrap) {
+    inspectCardWrap.innerHTML = renderInspectCard(inspectedMuscleId, heatmapData);
+  }
+
+  // 6. Update legend description
+  const legendNote = document.getElementById("heatmap-legend-note");
+  if (legendNote) {
+    legendNote.textContent = `Thresholds represent ${heatmapFilterMode === "hard" ? "hard stimulus sets (RPE≥8 / RIR≤2)" : "logged set volume"} for ${dateLabel(activeDate)} only, not scientific training quality.`;
+  }
+
+  // 7. Update sessions list
+  const sessionsWrap = document.getElementById("workout-sessions-wrap");
+  if (sessionsWrap) {
+    sessionsWrap.innerHTML = renderWorkoutSessionsList(sessionsOnActiveDate, activeDate);
+  }
+
+  // 8. Update recovery cards
+  const recoveryWrap = document.getElementById("recovery-cards-wrap");
+  if (recoveryWrap) {
+    recoveryWrap.innerHTML = renderWorkoutRecoveryCardsHtml();
+  }
+}
+
+/**
+ * Updates Training screen stimulus filter mode in place without recreating 3D viewer or 2D SVG
+ */
+function updateWorkoutFilterMode(newMode) {
+  heatmapFilterMode = newMode;
+  const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
+  const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+
+  // 1. Update filter tab button active classes
+  document.querySelectorAll("[data-heatmap-filter]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.heatmapFilter === newMode);
+  });
+
+  // 2. Update 3D viewer or 2D SVG
+  if (active3DViewer && anatomyDisplayMode === "3d" && typeof active3DViewer.updateState === "function") {
+    active3DViewer.updateState({ heatmapData, inspectedMuscleId });
+  } else {
+    const svgEl = document.querySelector(".anatomy-svg");
+    if (svgEl) {
+      updateAnatomySvg(svgEl, heatmapData ? heatmapData.muscles : {}, { selectedMuscle: inspectedMuscleId });
+    }
+  }
+
+  // 3. Update status note, inspect card, and legend note
+  const statusNoteEl = document.getElementById("heatmap-status-note");
+  if (statusNoteEl) {
+    statusNoteEl.innerHTML = renderWorkoutStatusNote(sessionsOnActiveDate, heatmapData, activeDate);
+  }
+
+  const inspectCardWrap = document.getElementById("inspect-card-wrap");
+  if (inspectCardWrap) {
+    inspectCardWrap.innerHTML = renderInspectCard(inspectedMuscleId, heatmapData);
+  }
+
+  const legendNote = document.getElementById("heatmap-legend-note");
+  if (legendNote) {
+    legendNote.textContent = `Thresholds represent ${newMode === "hard" ? "hard stimulus sets (RPE≥8 / RIR≤2)" : "logged set volume"} for ${dateLabel(activeDate)} only, not scientific training quality.`;
+  }
+}
+
 function workoutView() {
   // 1. Daily Heatmap calculation for activeDate
   const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
@@ -1127,30 +1727,7 @@ function workoutView() {
 
   const inspectCardHtml = renderInspectCard(inspectedMuscleId, heatmapData);
 
-  let statusNoteHtml = "";
-  if (!isTrainedDay) {
-    const hasAnySession = sessionsOnActiveDate.length > 0;
-    if (hasAnySession) {
-      statusNoteHtml = `
-        <div class="boundary-note" style="margin:0 0 10px; background:var(--paper); border-color:var(--line); text-align:left; font-size:11px;">
-          <strong>Detailed muscle tracking not recorded for ${dateLabel(activeDate)}</strong>
-          <p style="margin:2px 0 0;">Sessions on this date are general cardio or legacy entries without canonical muscle mappings. Showing neutral base anatomy (0 sets).</p>
-        </div>
-      `;
-    } else {
-      statusNoteHtml = `
-        <p class="form-help" style="margin:0 0 8px; font-size:11px; text-align:center; color:var(--muted);">
-          No training recorded for ${dateLabel(activeDate)}. Showing base anatomy (0 sets).
-        </p>
-      `;
-    }
-  } else {
-    statusNoteHtml = `
-      <p class="form-help" style="margin:0 0 8px; font-size:11px; text-align:center;">
-        Tap any muscle region to inspect sets and exercise attributions.
-      </p>
-    `;
-  }
+  const statusNoteHtml = renderWorkoutStatusNote(sessionsOnActiveDate, heatmapData, activeDate);
 
   const is3DSupported = isWebGLAvailable();
   const is3DActive = is3DSupported && anatomyDisplayMode === "3d";
@@ -1193,10 +1770,10 @@ function workoutView() {
           <button type="button" class="button ghost small-button" data-date="-1" aria-label="Previous day">‹</button>
           <div>
             <p class="eyebrow" style="margin:0;">DAILY HEATMAP</p>
-            <h3 style="margin:0; font-size:15px;">${dateLabel(activeDate)}</h3>
+            <h3 id="heatmap-date-title" style="margin:0; font-size:15px;">${dateLabel(activeDate)}</h3>
           </div>
           <button type="button" class="button ghost small-button" data-date="1" aria-label="Next day">›</button>
-          ${activeDate !== localDate() ? `<button type="button" class="text-button" id="btn-heatmap-today" style="font-size:11px; margin-left:4px;">Today</button>` : ""}
+          <span id="heatmap-today-wrap">${activeDate !== localDate() ? `<button type="button" class="text-button" id="btn-heatmap-today" style="font-size:11px; margin-left:4px;">Today</button>` : ""}</span>
         </div>
         <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
           ${filterSelectorHtml}
@@ -1204,7 +1781,7 @@ function workoutView() {
         </div>
       </div>
 
-      ${statusNoteHtml}
+      <div id="heatmap-status-note">${statusNoteHtml}</div>
 
       ${viewerHtml}
 
@@ -1219,7 +1796,7 @@ function workoutView() {
         <div class="legend-item"><span class="legend-color" style="background:#D83B43;"></span> 12–19 (Good)</div>
         <div class="legend-item"><span class="legend-color" style="background:#51406F;"></span> 20+ (Elite)</div>
       </div>
-      <p class="form-help" style="font-size:10px; margin-top:8px; text-align:center; color:var(--muted);">
+      <p class="form-help" id="heatmap-legend-note" style="font-size:10px; margin-top:8px; text-align:center; color:var(--muted);">
         Thresholds represent ${heatmapFilterMode === "hard" ? "hard stimulus sets (RPE≥8 / RIR≤2)" : "logged set volume"} for ${dateLabel(activeDate)} only, not scientific training quality.
       </p>
     </section>
@@ -1228,7 +1805,8 @@ function workoutView() {
   // 2. Estimated Recovery Tracker calculation
   const allRecovery = calculateAllMuscleRecovery(data.workouts, data.recoveryHours, data.recoveryOverrides, new Date());
 
-  const recoveryCardsHtml = allRecovery.map((item) => {
+  const recoveryCardsHtml = renderWorkoutRecoveryCardsHtml();
+  const allRecoveryLegacy = allRecovery.map((item) => {
     let badgeClass = "badge-unlogged";
     let badgeText = item.statusLabel;
 
@@ -1293,7 +1871,7 @@ function workoutView() {
       Mathematical elapsed-time estimates based on your logged sessions and configured recovery windows. This is purely descriptive accounting; it does not measure biological recovery or provide workout coaching.
     </div>
 
-    <div class="recovery-container">
+    <div class="recovery-container" id="recovery-cards-wrap">
       ${recoveryCardsHtml}
     </div>
   `;
@@ -1303,15 +1881,15 @@ function workoutView() {
 
     <section class="section-head" style="margin-top:20px;">
       <div>
-        <p class="eyebrow">SESSIONS FOR ${dateLabel(activeDate).toUpperCase()}</p>
+        <p class="eyebrow" id="sessions-date-eyebrow">SESSIONS FOR ${dateLabel(activeDate).toUpperCase()}</p>
         <h2>Workout &amp; cardio log</h2>
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; align-items:center;">
         <div style="display:flex; align-items:center; gap:4px; margin-right:4px;">
           <button type="button" class="button ghost small-button" data-date="-1" aria-label="Previous day">‹</button>
-          <span style="font-size:12px; font-weight:600; min-width:80px; text-align:center;">${dateLabel(activeDate)}</span>
+          <span id="sessions-date-indicator" style="font-size:12px; font-weight:600; min-width:80px; text-align:center;">${dateLabel(activeDate)}</span>
           <button type="button" class="button ghost small-button" data-date="1" aria-label="Next day">›</button>
-          ${activeDate !== localDate() ? `<button type="button" class="text-button" id="btn-session-today" data-action="go-today" style="font-size:11px; margin-left:2px;">Today</button>` : ""}
+          <span id="session-today-wrap">${activeDate !== localDate() ? `<button type="button" class="text-button" id="btn-session-today" data-action="go-today" style="font-size:11px; margin-left:2px;">Today</button>` : ""}</span>
         </div>
         <button type="button" class="button ghost small-button" id="toggle-cardio-insight" aria-label="Request cardio insight">Cardio insight</button>
         <button type="button" class="button ghost small-button" data-action="manage-custom-exercises" aria-label="Manage custom exercises">Custom exercises</button>
@@ -1326,55 +1904,9 @@ function workoutView() {
       </p>
     </div>
 
-    ${
-      list.length
-        ? `<div class="workout-list">
-            ${list
-              .map((x) => {
-                const status = x.detailStatus || getWorkoutDetailStatus(x);
-                let badgeHtml = "";
-                if (status === "legacy") {
-                  badgeHtml = `<span class="detail-badge badge-legacy">Legacy workout — detailed muscle data unavailable</span>`;
-                } else if (status === "general") {
-                  badgeHtml = `<span class="detail-badge badge-general">Detailed muscle data not recorded</span>`;
-                } else if (status === "incomplete") {
-                  badgeHtml = `<span class="detail-badge badge-incomplete">Incomplete muscle data</span>`;
-                } else if (status === "detailed") {
-                  badgeHtml = `<span class="detail-badge badge-detailed">${detailedBadgeText(x)}</span>`;
-                }
-
-                const lateBadge = x.loggingStatus === "late" ? `<span class="late-badge">Late entry</span>` : "";
-
-                const exerciseSnippet = x.exercises && x.exercises.length
-                  ? `<p class="form-help" style="margin-top:6px; font-size:12px; color:var(--ink);">
-                      ${x.exercises.map((e) => `<strong>${esc(e.name)}</strong> (${(e.sets || []).filter(isValidSet).length} sets)`).join(" · ")}
-                    </p>`
-                  : "";
-
-                return `<article>
-                  <div class="workout-type">${x.type === "Cardio" ? "↗" : "□"}</div>
-                  <div>
-                    <div style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">
-                      <h3 style="margin:0;">${esc(x.title || "Workout")}</h3>
-                      ${lateBadge}
-                    </div>
-                    <div>${badgeHtml}</div>
-                    <p style="margin-top:4px;">
-                      ${x.type ? esc(x.type) : "Session"}${x.minutes ? ` · ${x.minutes} min` : ""}${x.distance ? ` · ${x.distance} km` : ""}${x.note ? ` · ${esc(x.note)}` : ""}
-                    </p>
-                    ${exerciseSnippet}
-                    <time>${x.date ? dateLabel(x.date) : "Date unrecorded"}${x.time ? ` at ${x.time}` : ""}</time>
-                  </div>
-                  <div class="card-actions">
-                    <button type="button" data-edit-workout="${x.id}" aria-label="Edit session">Edit</button>
-                    <button type="button" data-delete-workout="${x.id}" aria-label="Delete session">×</button>
-                  </div>
-                </article>`;
-              })
-              .join("")}
-          </div>`
-        : empty(`No sessions logged for ${dateLabel(activeDate)}`, "Add a record for this day if you want one. Nothing is assumed about your gym plan.", "Add session", "workout_editor", "workout")
-    }
+    <div id="workout-sessions-wrap">
+      ${renderWorkoutSessionsList(sessionsOnActiveDate, activeDate)}
+    </div>
 
     ${recoveryHtml}
   </main>`;
@@ -1396,7 +1928,7 @@ function createDefaultWorkoutSession() {
   };
 }
 
-function openWorkoutEditor(id = null) {
+export function openWorkoutEditor(id = null) {
   if (id) {
     const existing = data.workouts.find((w) => w.id === id);
     if (existing) {
@@ -1435,13 +1967,12 @@ function workoutEditorView() {
       Record what you train. This screen stores sets, repetitions, and muscle involvement; it never prescribes exercises, workouts, or target weights.
     </div>
 
-    ${
-      session.isLegacy
-        ? `<div class="boundary-note" style="background:#fbf8f2; border-color:#dcd3c3; color:#726859; margin-bottom:14px;">
+    ${session.isLegacy
+      ? `<div class="boundary-note" style="background:#fbf8f2; border-color:#dcd3c3; color:#726859; margin-bottom:14px;">
             <strong>Legacy workout — detailed muscle data unavailable.</strong>
             <p style="margin:4px 0 0; font-size:11px;">You can update session fields above or add exercises below to upgrade this historical record.</p>
           </div>`
-        : ""
+      : ""
     }
 
     <!-- REST TIMER WITH SOUND & HAPTIC ALERTS -->
@@ -1508,17 +2039,16 @@ function workoutEditorView() {
           <button type="button" class="button ghost small-button" id="btn-open-exercise-picker">+ Add Exercise</button>
         </div>
 
-        ${
-          session.exercises && session.exercises.length
-            ? `<div id="workout-exercises-container">
+        ${session.exercises && session.exercises.length
+      ? `<div id="workout-exercises-container">
                 ${session.exercises
-                  .map((ex, exIdx) => {
-                    const primaryNames = (ex.muscleMapping?.primary || [])
-                      .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m);
-                    const secondaryNames = (ex.muscleMapping?.secondary || [])
-                      .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m);
+        .map((ex, exIdx) => {
+          const primaryNames = (ex.muscleMapping?.primary || [])
+            .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m);
+          const secondaryNames = (ex.muscleMapping?.secondary || [])
+            .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m);
 
-                    return `<div class="exercise-block" data-exercise-index="${exIdx}">
+          return `<div class="exercise-block" data-exercise-index="${exIdx}">
                       <div class="exercise-block-header">
                         <div>
                           <p class="exercise-block-cat">${esc(ex.category || "Exercise")}${ex.isCustom ? " · Custom" : ""}</p>
@@ -1529,17 +2059,15 @@ function workoutEditorView() {
 
                       <div class="muscle-chips">
                         <span style="font-size:10px; color:var(--muted); margin-right:2px;">Primary:</span>
-                        ${
-                          primaryNames.length
-                            ? primaryNames.map((p) => `<span class="chip-primary">${esc(p)}</span>`).join("")
-                            : `<span style="font-size:10px; color:var(--red);">None (incomplete)</span>`
-                        }
-                        ${
-                          secondaryNames.length
-                            ? `<span style="font-size:10px; color:var(--muted); margin-left:4px; margin-right:2px;">Secondary:</span>
+                        ${primaryNames.length
+              ? primaryNames.map((p) => `<span class="chip-primary">${esc(p)}</span>`).join("")
+              : `<span style="font-size:10px; color:var(--red);">None (incomplete)</span>`
+            }
+                        ${secondaryNames.length
+              ? `<span style="font-size:10px; color:var(--muted); margin-left:4px; margin-right:2px;">Secondary:</span>
                                ${secondaryNames.map((s) => `<span class="chip-secondary">${esc(s)}</span>`).join("")}`
-                            : ""
-                        }
+              : ""
+            }
                         <button type="button" class="chip-edit-link" data-edit-exercise-muscles="${exIdx}">Edit muscles</button>
                       </div>
 
@@ -1555,7 +2083,7 @@ function workoutEditorView() {
                         </thead>
                         <tbody>
                           ${(ex.sets || [])
-                            .map((s, sIdx) => `
+              .map((s, sIdx) => `
                               <tr>
                                 <td class="col-num">${sIdx + 1}</td>
                                 <td>
@@ -1572,7 +2100,7 @@ function workoutEditorView() {
                                 </td>
                               </tr>
                             `)
-                            .join("")}
+              .join("")}
                         </tbody>
                       </table>
                       <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:8px;">
@@ -1582,13 +2110,13 @@ function workoutEditorView() {
                         <button type="button" class="button ghost small-button" data-add-warmup="${exIdx}" title="Auto-insert progressive warmup sets">🔥 Warmup</button>
                       </div>
                     </div>`;
-                  })
-                  .join("")}
+        })
+        .join("")}
               </div>`
-            : `<div class="empty" style="padding:22px; margin-bottom:14px; background:var(--card); border:1px dashed var(--line); border-radius:12px;">
+      : `<div class="empty" style="padding:22px; margin-bottom:14px; background:var(--card); border:1px dashed var(--line); border-radius:12px;">
                 <p class="form-help" style="margin:0;">No exercises added yet. Tap <strong>+ Add Exercise</strong> above to record sets and muscles, or save now as a general/cardio record.</p>
               </div>`
-        }
+    }
       </section>
 
       <div style="display:flex; gap:10px; margin-top:20px;">
@@ -1600,6 +2128,36 @@ function workoutEditorView() {
 }
 
 // ---------------- DATA & SETTINGS VIEW ----------------
+function emergencyRecoveryCardHtml() {
+  const st = getStorageStatus();
+  const snapshots = getRecoverySnapshots();
+  const latest = snapshots[0] || null;
+  const healthLabel = st.isCorrupted
+    ? `<span style="color:var(--red); font-weight:700;">Corrupted / Recovery Mode</span>`
+    : st.isUnsupportedFuture
+    ? `<span style="color:var(--red); font-weight:700;">Unsupported Schema (v${esc(String(st.futureVersion))})</span>`
+    : st.isStorageUnavailable
+    ? `<span style="color:var(--red); font-weight:700;">Unavailable / Access Denied</span>`
+    : `<span style="color:#365e14; font-weight:700;">Healthy (Schema v${CURRENT_SCHEMA_VERSION})</span>`;
+
+  const snapshotInfo = latest
+    ? `Latest snapshot: <strong>${esc(new Date(latest.timestamp).toLocaleString())}</strong> (reason: <code>${esc(latest.reason)}</code>, schema v${esc(String(latest.version))}) — ${snapshots.length} stored`
+    : "No emergency snapshot stored yet. Snapshots are created automatically before schema upgrades or replacements.";
+
+  const hasRaw = Boolean(st.isCorrupted || st.isUnsupportedFuture || getQuarantinedData());
+
+  return `<section class="data-card" id="card-emergency-recovery">
+      <h2>Emergency Recovery & Snapshots</h2>
+      <p>Storage Health: ${healthLabel}</p>
+      <p class="form-help" style="margin-bottom:10px;">${snapshotInfo}</p>
+      <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <button type="button" class="button ghost" id="btn-create-snapshot" ${st.isCorrupted || st.isUnsupportedFuture ? "disabled" : ""}>Create Emergency Snapshot</button>
+        ${latest ? `<button type="button" class="button ghost" id="btn-restore-snapshot">Restore Latest Snapshot</button>` : ""}
+        ${hasRaw ? `<button type="button" class="button primary" id="btn-export-corrupt-raw">Export Preserved Raw Data</button>` : ""}
+      </div>
+    </section>`;
+}
+
 function dataView() {
   return `<main class="screen">
     <header class="simple-head">
@@ -1613,16 +2171,21 @@ function dataView() {
     <section class="data-card">
       <h2>Export Backups</h2>
       <p>Download your complete data as JSON, or export specific logs as standard CSV spreadsheets. Your data remains strictly on this device unless you export it.</p>
-      <small class="form-help" style="margin-bottom:8px; display:block;">Note: JSON backups store complete structured logs and profile data. Meal photos remain stored in your local browser database and are not bundled into the lightweight JSON export.</small>
-      <button type="button" class="button primary" data-export="json">Export JSON Backup (v2)</button>
-      <button type="button" class="button ghost" data-export="foods">Export Food Logs (CSV)</button>
-      <button type="button" class="button ghost" data-export="workouts">Export Training Logs (CSV)</button>
-      <button type="button" class="button ghost" data-export="measurements">Export Measurements (CSV)</button>
+      <small class="form-help" style="margin-bottom:8px; display:block;">Note: Standard JSON backups store complete structured logs and profile data. Meal photos remain stored in your local browser database unless you choose Full Backup.</small>
+      <div class="two mt-2">
+        <button type="button" class="button primary" data-export="json">Export JSON Backup (v${CURRENT_SCHEMA_VERSION})</button>
+        <button type="button" class="button ghost" data-export="full-json" id="btn-export-full">Export Full Backup with Photos</button>
+      </div>
+      <div class="two mt-2">
+        <button type="button" class="button ghost" data-export="foods">Export Food Logs (CSV)</button>
+        <button type="button" class="button ghost" data-export="workouts">Export Training Logs (CSV)</button>
+      </div>
+      <button type="button" class="button ghost mt-2" data-export="measurements">Export Measurements (CSV)</button>
     </section>
 
     <section class="data-card">
       <h2>Import Backup</h2>
-      <p>Restore or merge records from a LEAN MODE JSON backup file.</p>
+      <p>Restore or merge records from a LEAN MODE JSON backup file (standard or full with photos).</p>
       <label class="photo-picker">
         <input id="import-file" type="file" accept="application/json" />
         <span id="import-file-name">Select JSON backup file</span>
@@ -1633,6 +2196,15 @@ function dataView() {
       </div>
       <small class="form-help">"Merge" combines records without duplicate entries. "Replace" completely overwrites local data.</small>
     </section>
+
+    <section class="data-card" id="card-photo-diagnostics">
+      <h2>Meal Photo Diagnostics</h2>
+      <p>Inspect local IndexedDB attachment integrity (non-destructive).</p>
+      <button type="button" class="button ghost" id="btn-check-attachments">Run Photo Diagnostics</button>
+      <div id="photo-diagnostics-results" class="mt-2 text-sm text-dim hidden"></div>
+    </section>
+
+    ${emergencyRecoveryCardHtml()}
 
     <section class="data-card">
       <h2>Import from Other Apps (Hevy, Strong, FitNotes)</h2>
@@ -1677,7 +2249,7 @@ function exercisePickerModalHtml() {
     return true;
   });
 
-  return `<div class="modal-backdrop" id="modal-exercise-picker">
+  return `<div class="modal-backdrop" id="modal-exercise-picker" style="z-index:100;">
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="picker-title">
       <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
       <p class="eyebrow">EXERCISE CATALOG</p>
@@ -1687,8 +2259,8 @@ function exercisePickerModalHtml() {
 
       <div class="filter-pills">
         ${categories
-          .map((cat) => `<button type="button" class="filter-pill ${activePickerCategory === cat ? "is-active" : ""}" data-picker-cat="${cat}">${cat}</button>`)
-          .join("")}
+      .map((cat) => `<button type="button" class="filter-pill ${activePickerCategory === cat ? "is-active" : ""}" data-picker-cat="${cat}">${cat}</button>`)
+      .join("")}
       </div>
 
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
@@ -1697,24 +2269,23 @@ function exercisePickerModalHtml() {
       </div>
 
       <div class="exercise-picker-list">
-        ${
-          filtered.length
-            ? filtered
-                .map((ex) => {
-                  const prims = (ex.defaultPrimary || [])
-                    .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m)
-                    .join(", ");
-                  return `<button type="button" class="picker-item" data-pick-exercise-id="${esc(ex.id)}" data-is-custom="${ex.isCustom ? "true" : "false"}">
+        ${filtered.length
+      ? filtered
+        .map((ex) => {
+          const prims = (ex.defaultPrimary || [])
+            .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m)
+            .join(", ");
+          return `<button type="button" class="picker-item" data-pick-exercise-id="${esc(ex.id)}" data-is-custom="${ex.isCustom ? "true" : "false"}">
                     <div>
                       <div style="font-weight:700; font-size:14px;">${esc(ex.name)}${ex.isCustom ? ` <span style="font-size:10px; color:#3b6b32; font-weight:600;">(Custom)</span>` : ""}</div>
                       <div style="font-size:11px; color:var(--muted);">${esc(ex.category || "General")}${prims ? ` · Primary: ${esc(prims)}` : ""}</div>
                     </div>
                     <span style="font-size:18px; color:var(--muted); font-weight:700;">+</span>
                   </button>`;
-                })
-                .join("")
-            : `<div class="empty" style="padding:16px;"><p class="form-help">No matching exercises found.</p></div>`
-        }
+        })
+        .join("")
+      : `<div class="empty" style="padding:16px;"><p class="form-help">No matching exercises found.</p></div>`
+    }
       </div>
     </section>
   </div>`;
@@ -1728,7 +2299,7 @@ function muscleMappingModalHtml(exIdx) {
   const currentPrimary = new Set(ex.muscleMapping?.primary || []);
   const currentSecondary = new Set(ex.muscleMapping?.secondary || []);
 
-  return `<div class="modal-backdrop" id="modal-muscle-mapping">
+  return `<div class="modal-backdrop" id="modal-muscle-mapping" style="z-index:100;">
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="muscle-map-title">
       <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
       <p class="eyebrow">MUSCLE ATTRIBUTION</p>
@@ -1739,11 +2310,11 @@ function muscleMappingModalHtml(exIdx) {
 
       <div class="muscle-grid">
         ${CANONICAL_CATALOG.map((m) => {
-          let currentRole = "none";
-          if (currentPrimary.has(m.id)) currentRole = "primary";
-          else if (currentSecondary.has(m.id)) currentRole = "secondary";
+    let currentRole = "none";
+    if (currentPrimary.has(m.id)) currentRole = "primary";
+    else if (currentSecondary.has(m.id)) currentRole = "secondary";
 
-          return `<div class="muscle-select-item">
+    return `<div class="muscle-select-item">
             <span style="font-weight:600;">${esc(m.name)}</span>
             <select data-muscle-role-select="${m.id}" data-ex-idx="${exIdx}">
               <option value="none" ${currentRole === "none" ? "selected" : ""}>None</option>
@@ -1751,7 +2322,7 @@ function muscleMappingModalHtml(exIdx) {
               <option value="secondary" ${currentRole === "secondary" ? "selected" : ""}>Secondary (Involved)</option>
             </select>
           </div>`;
-        }).join("")}
+  }).join("")}
       </div>
 
       <div style="display:flex; gap:10px; margin-top:14px;">
@@ -1764,7 +2335,7 @@ function muscleMappingModalHtml(exIdx) {
 
 function customExercisesManagerModalHtml() {
   const customExercises = data.customExercises || [];
-  return `<div class="modal-backdrop" id="modal-custom-exercises">
+  return `<div class="modal-backdrop" id="modal-custom-exercises" style="z-index:100;">
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="ce-mgr-title">
       <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
       <p class="eyebrow">CUSTOM LIBRARY</p>
@@ -1778,13 +2349,12 @@ function customExercisesManagerModalHtml() {
       </div>
 
       <div class="exercise-picker-list" style="max-height:260px;">
-        ${
-          customExercises.length
-            ? customExercises.map((ce) => {
-                const prims = (ce.defaultPrimary || [])
-                  .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m)
-                  .join(", ");
-                return `<div class="picker-item" style="cursor:default;">
+        ${customExercises.length
+      ? customExercises.map((ce) => {
+        const prims = (ce.defaultPrimary || [])
+          .map((m) => CANONICAL_CATALOG.find((c) => c.id === m)?.name || m)
+          .join(", ");
+        return `<div class="picker-item" style="cursor:default;">
                   <div>
                     <div style="font-weight:700; font-size:14px;">${esc(ce.name)}</div>
                     <div style="font-size:11px; color:var(--muted);">${esc(ce.category || "Custom")}${prims ? ` · Primary: ${esc(prims)}` : ""}</div>
@@ -1794,9 +2364,9 @@ function customExercisesManagerModalHtml() {
                     <button type="button" class="btn-del-set" data-delete-ce-id="${esc(ce.id)}" aria-label="Delete ${esc(ce.name)}">×</button>
                   </div>
                 </div>`;
-              }).join("")
-            : `<div class="empty" style="padding:16px;"><p class="form-help">No custom exercises created yet.</p></div>`
-        }
+      }).join("")
+      : `<div class="empty" style="padding:16px;"><p class="form-help">No custom exercises created yet.</p></div>`
+    }
       </div>
     </section>
   </div>`;
@@ -1810,7 +2380,7 @@ function customExerciseFormModalHtml(ceId = null) {
 
   const categories = ["Chest", "Back", "Shoulders", "Arms", "Legs", "Core", "Other"];
 
-  return `<div class="modal-backdrop" id="modal-custom-ex-form">
+  return `<div class="modal-backdrop" id="modal-custom-ex-form" style="z-index:100;">
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="ce-form-title">
       <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
       <p class="eyebrow">${isEditing ? "EDIT EXERCISE" : "NEW EXERCISE"}</p>
@@ -1831,11 +2401,11 @@ function customExerciseFormModalHtml(ceId = null) {
 
         <div class="muscle-grid">
           ${CANONICAL_CATALOG.map((m) => {
-            let role = "none";
-            if (currentPrimary.has(m.id)) role = "primary";
-            else if (currentSecondary.has(m.id)) role = "secondary";
+    let role = "none";
+    if (currentPrimary.has(m.id)) role = "primary";
+    else if (currentSecondary.has(m.id)) role = "secondary";
 
-            return `<div class="muscle-select-item">
+    return `<div class="muscle-select-item">
               <span style="font-weight:600;">${esc(m.name)}</span>
               <select name="muscle_${m.id}">
                 <option value="none" ${role === "none" ? "selected" : ""}>None</option>
@@ -1843,7 +2413,7 @@ function customExerciseFormModalHtml(ceId = null) {
                 <option value="secondary" ${role === "secondary" ? "selected" : ""}>Secondary (Involved)</option>
               </select>
             </div>`;
-          }).join("")}
+  }).join("")}
         </div>
 
         <div style="display:flex; gap:10px; margin-top:14px;">
@@ -1857,7 +2427,7 @@ function customExerciseFormModalHtml(ceId = null) {
 
 function recoveryConfigModalHtml() {
   const currentHours = validateRecoveryHours(data.recoveryHours || {});
-  return `<div class="modal-backdrop" id="modal-recovery-config">
+  return `<div class="modal-backdrop" id="modal-recovery-config" style="z-index:100;">
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="rc-title" style="max-height:85vh; overflow-y:auto;">
       <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
       <p class="eyebrow">RECOVERY SETTINGS</p>
@@ -1908,14 +2478,14 @@ function plateCalculatorModalHtml(exIdx) {
 
   const platesHtml = calc.platesPerSide.length > 0
     ? calc.platesPerSide.map((p) => {
-        return `<span class="plate-disc" style="background:${p.bg}; color:${p.text}; border: 1px solid ${p.border};">${p.count}× ${p.label}</span>`;
-      }).join(" ")
+      return `<span class="plate-disc" style="background:${p.bg}; color:${p.text}; border: 1px solid ${p.border};">${p.count}× ${p.label}</span>`;
+    }).join(" ")
     : `<span style="font-size:12px; color:var(--muted); font-style:italic;">Empty Barbell (No plates needed)</span>`;
 
   const perSideWeight = calc.platesPerSide.reduce((s, p) => s + p.weightKg * p.count, 0);
 
   return `
-    <div class="modal-backdrop">
+    <div class="modal-backdrop" style="z-index:100;">
       <section class="modal" role="dialog" aria-modal="true" aria-labelledby="plate-calc-title">
         <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
         <p class="eyebrow">BARBELL RACK & SLEEVE SOLVER</p>
@@ -1966,7 +2536,7 @@ function modal(kind, editId = null) {
   const isMeasurement = kind === "measurement";
   const existing = data.measurements.find((x) => x.id === editId);
 
-  return `<div class="modal-backdrop">
+  return `<div class="modal-backdrop" style="z-index:100;">
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
       <p class="eyebrow">${existing ? "EDIT RECORD" : "NEW RECORD"}</p>
@@ -1997,16 +2567,55 @@ function layout() {
     workout_editor: workoutEditorView,
     data: dataView
   };
-  app.innerHTML = `<div class="app-shell">
-    ${views[activeView]()}
-    <nav class="bottom-nav">
-      ${navButton("today", "⌂", "Today")}
-      ${navButton("progress", "◔", "Progress")}
-      <button type="button" class="quick-add" data-action="food" aria-label="Log food">+</button>
-      ${navButton("workouts", "□", "Training")}
-      ${navButton("data", "↥", "Data")}
-    </nav>
-  </div>`;
+  const rootApp = app || (typeof document !== "undefined" ? document.querySelector("#app") : null);
+  if (!rootApp) return;
+
+  const isInitialBoot = !shouldPreserveBottomNav(rootApp);
+  const isViewChange = previousRenderedView !== null && previousRenderedView !== activeView;
+
+  // Lifecycle Coordination (Sub-step 1.4.3):
+  // 1. Immediately destroy 3D viewer before DOM replacement when leaving workouts or switching to 2D
+  if (active3DViewer && (activeView !== "workouts" || anatomyDisplayMode !== "3d")) {
+    active3DViewer.destroy();
+    active3DViewer = null;
+  }
+
+  // 2. Dismiss any open modal overlay when navigating between screens
+  if (isViewChange) {
+    closeModal();
+  }
+
+  // 3. Clear unpersisted workout editing session when leaving workout editor
+  if (previousRenderedView === "workout_editor" && activeView !== "workout_editor") {
+    editingWorkoutSession = null;
+  }
+
+  if (isInitialBoot) {
+    rootApp.innerHTML = `<div class="app-shell">
+      <div id="storage-status-banner">${storageRecoveryBannerHtml()}</div>
+      <div id="screen-container" class="screen-container">
+        ${views[activeView]()}
+      </div>
+      <nav class="bottom-nav">
+        ${navButton("today", "⌂", "Today", activeView)}
+        ${navButton("progress", "◔", "Progress", activeView)}
+        <button type="button" class="quick-add" data-action="food" aria-label="Log food">+</button>
+        ${navButton("workouts", "□", "Training", activeView)}
+        ${navButton("data", "↥", "Data", activeView)}
+      </nav>
+    </div>`;
+  } else {
+    updateStorageBannerInPlace();
+    const existingScreenContainer = rootApp.querySelector("#screen-container");
+    const existingNav = rootApp.querySelector(".bottom-nav");
+    if (existingScreenContainer) {
+      existingScreenContainer.innerHTML = views[activeView]();
+      if (isViewChange) {
+        triggerScreenEntrance(existingScreenContainer);
+      }
+    }
+    updateBottomNavInPlace(existingNav, activeView);
+  }
 
   if (previousRenderedView !== activeView) {
     if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
@@ -2020,6 +2629,51 @@ function layout() {
     requestWakeLock();
   } else {
     releaseWakeLock();
+  }
+
+  // Today view: trigger smooth calorie ring animation
+  if (activeView === "today") {
+    const ringEl = document.getElementById("calorie-ring");
+    if (ringEl) {
+      const todayEntries = data.entries.filter((x) => x.date === activeDate);
+      const totals = nutrition(todayEntries);
+      const calTarget = targetCalories(data.profile);
+      const metrics = calculateRingMetrics({
+        totalsCalories: totals.calories,
+        targetCalories: calTarget
+      });
+
+      const isSameDate = lastCalorieRingState.date === activeDate;
+      const isSameView = lastCalorieRingState.view === "today";
+      const startPercent = (isSameDate && isSameView) ? lastCalorieRingState.percent : 0;
+      const startValue = (isSameDate && isSameView) ? lastCalorieRingState.value : 0;
+
+      if (activeCalorieAnim && typeof activeCalorieAnim.cancel === "function") {
+        activeCalorieAnim.cancel();
+      }
+
+      activeCalorieAnim = animateCalorieRing(ringEl, {
+        startPercent,
+        targetPercent: metrics.targetPercent,
+        startValue,
+        targetValue: metrics.displayNumber,
+        formatNumber: number,
+        duration: 550,
+        onComplete: (res) => {
+          lastCalorieRingState = {
+            date: activeDate,
+            view: "today",
+            percent: res.percent,
+            value: res.value
+          };
+        }
+      });
+    }
+  } else {
+    cancelCalorieAnimation();
+    if (lastCalorieRingState.view === "today") {
+      lastCalorieRingState.view = activeView;
+    }
   }
 
   // Hydrate photo thumbnails asynchronously if on todayView or foodView
@@ -2055,60 +2709,97 @@ function layout() {
     }
   }
 
-  // Stage 3: Mount or Dispose 3D Anatomy Viewer
+  // Stage 3: Mount or Dispose 3D Anatomy Viewer (Preserves alive canvas across date changes)
   if (activeView === "workouts" && anatomyDisplayMode === "3d" && isWebGLAvailable()) {
     const mountEl = document.getElementById("anatomy-3d-mount");
     if (mountEl) {
-      if (active3DViewer) {
-        active3DViewer.destroy();
-        active3DViewer = null;
+      const hasMountedCanvas = mountEl.querySelector("canvas");
+      if (!active3DViewer || !hasMountedCanvas) {
+        if (active3DViewer) {
+          active3DViewer.destroy();
+          active3DViewer = null;
+        }
+        const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
+        const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+
+        createAnatomy3DViewer(mountEl, {
+          heatmapData,
+          initialPresentationMode: presentationMode3D,
+          initialSplitMode: splitMode3D,
+          inspectedMuscleId,
+          onMuscleSelect: (info) => {
+            inspectedMuscleId = info ? info.muscleId : null;
+            const cardWrap = document.getElementById("inspect-card-wrap");
+            if (cardWrap) {
+              const currentSessions = data.workouts.filter((w) => w.date === activeDate);
+              const currentHeatmap = calculateDailyHeatmap(currentSessions, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+              cardWrap.innerHTML = renderInspectCard(inspectedMuscleId, currentHeatmap);
+            }
+          }
+        }).then((viewer) => {
+          if (viewer && viewer.supported) {
+            active3DViewer = viewer;
+            consumePendingActivationEvent();
+
+            if (initialParams?.get("capture_name")) {
+              const capName = initialParams.get("capture_name");
+              setTimeout(async () => {
+                const canvas = document.querySelector("#a3d-canvas-box canvas");
+                if (canvas) {
+                  const dataUrl = canvas.toDataURL("image/png");
+                  await fetch("/save-screenshot?name=" + capName, {
+                    method: "POST",
+                    body: dataUrl
+                  });
+                  console.log("Saved capture: " + capName);
+                }
+              }, 800);
+            }
+          }
+        });
+      } else {
+        // Viewer already alive & canvas mounted: update state in place without teardown
+        const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
+        const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+        active3DViewer.updateState({ heatmapData, inspectedMuscleId });
+        consumePendingActivationEvent();
       }
-      const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
-      const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
-
-      createAnatomy3DViewer(mountEl, {
-        heatmapData,
-        initialPresentationMode: presentationMode3D,
-        initialSplitMode: splitMode3D,
-        inspectedMuscleId,
-        onMuscleSelect: (info) => {
-          inspectedMuscleId = info ? info.muscleId : null;
-          const cardWrap = document.getElementById("inspect-card-wrap");
-          if (cardWrap) {
-            cardWrap.innerHTML = renderInspectCard(inspectedMuscleId, heatmapData);
-          }
-        }
-      }).then((viewer) => {
-        if (viewer && viewer.supported) {
-          active3DViewer = viewer;
-
-          if (initialParams?.get("capture_name")) {
-            const capName = initialParams.get("capture_name");
-            setTimeout(async () => {
-              const canvas = document.querySelector("#a3d-canvas-box canvas");
-              if (canvas) {
-                const dataUrl = canvas.toDataURL("image/png");
-                await fetch("/save-screenshot?name=" + capName, {
-                  method: "POST",
-                  body: dataUrl
-                });
-                console.log("Saved capture: " + capName);
-              }
-            }, 800);
-          }
-        }
-      });
     }
-  } else if (activeView !== "workouts" && active3DViewer) {
+  } else if (active3DViewer) {
+    // Cleanly destroy viewer when navigating away from workouts or switching to 2D
     active3DViewer.destroy();
     active3DViewer = null;
   }
 }
 
-function openModal(kind, id = null) {
-  document.querySelector(".modal-backdrop")?.remove();
-  document.body.insertAdjacentHTML("beforeend", modal(kind, id));
-  document.querySelector(".modal input")?.focus();
+export function closeModal() {
+  if (typeof document === "undefined") return;
+  const backdrops = document.querySelectorAll(".modal-backdrop");
+  for (const b of backdrops) {
+    b.remove();
+  }
+  const rootApp = document.querySelector("#app");
+  if (rootApp) {
+    rootApp.removeAttribute("aria-hidden");
+  }
+}
+
+export function openModal(kind, id = null) {
+  if (typeof document === "undefined") return;
+  closeModal();
+  const html = modal(kind, id);
+  if (!html) return;
+  document.body.insertAdjacentHTML("beforeend", html);
+  const backdrop = document.querySelector(".modal-backdrop");
+  if (backdrop) {
+    backdrop.style.zIndex = "100";
+  }
+  const rootApp = document.querySelector("#app");
+  if (rootApp) {
+    rootApp.setAttribute("aria-hidden", "true");
+  }
+  const focusable = document.querySelector(".modal input, .modal select, .modal textarea, .modal button");
+  focusable?.focus();
 }
 
 function download(name, content, type) {
@@ -2136,1102 +2827,1601 @@ function csv(rows) {
   ].join("\n");
 }
 
-// ---------------- EVENT BUS ----------------
-document.addEventListener("click", (event) => {
-  // Quick-tap portion preset chips for liquid/semi-liquid foods
-  const amountChip = event.target.closest("[data-set-amount]");
-  if (amountChip) {
-    const val = amountChip.dataset.setAmount;
-    const inp = document.querySelector("#food-amount");
-    if (inp) {
-      inp.value = val;
-      inp.dispatchEvent(new Event("input", { bubbles: true }));
+/**
+ * Targeted DOM update for the hydration tracker card (Step 1.2).
+ * Updates progress counters, fill width, and triggers ripple feedback on increments.
+ */
+function updateHydrationCardDOM(card, water, delta = 0, hasChanged = true) {
+  if (!card) return;
+  const pctEl = card.querySelector("#hydration-pct-label");
+  const valEl = card.querySelector("#hydration-val-label");
+  const subEl = card.querySelector("#hydration-sub-label");
+  const fillEl = card.querySelector("#hydration-fill");
+  const gaugeEl = card.querySelector("#hydration-gauge");
+
+  if (pctEl) pctEl.textContent = `HYDRATION (${water.percent}%)`;
+  if (valEl) valEl.innerHTML = `${number(water.currentMl)} / ${number(water.targetMl)} <small>ml</small>`;
+  if (subEl) {
+    subEl.textContent = `Target: 35ml/kg · ${water.remainingMl > 0 ? `${number(water.remainingMl)} ml left` : "Daily goal reached! ✓"}`;
+  }
+
+  if (fillEl) {
+    fillEl.style.width = `${water.percent}%`;
+  }
+
+  if (gaugeEl) {
+    gaugeEl.setAttribute("aria-valuenow", String(water.percent));
+    gaugeEl.setAttribute("aria-valuetext", `${number(water.currentMl)} of ${number(water.targetMl)} ml`);
+    gaugeEl.setAttribute("aria-label", `Hydration progress: ${water.percent}%`);
+    if (water.percent >= 100) {
+      gaugeEl.classList.add("is-completed");
+    } else {
+      gaugeEl.classList.remove("is-completed");
     }
-    return;
+
+    if (delta > 0) {
+      gaugeEl.classList.remove("is-rippling");
+      void gaugeEl.offsetWidth; // Force reflow to cleanly restart ripple animation
+      gaugeEl.classList.add("is-rippling");
+    } else {
+      gaugeEl.classList.remove("is-rippling");
+    }
   }
 
-  // Modal close on backdrop or X button
-  if (event.target.closest("[data-close-modal]")) {
-    document.querySelector(".modal-backdrop")?.remove();
-    return;
+  // Live accessibility announcement (only after user-initiated update where value actually changed)
+  const announcer = card.querySelector("#hydration-announcer");
+  if (announcer && delta !== 0 && hasChanged) {
+    announcer.textContent = formatWaterAnnouncement(water.currentMl, water.targetMl);
   }
-  if (event.target.closest("[data-action='reset-recovery-defaults']")) {
-    data.recoveryHours = {};
-    persist();
-    document.querySelector(".modal-backdrop")?.remove();
-    layout();
-    return;
-  }
+}
 
-  const nav = event.target.closest("[data-nav]");
-  if (nav) {
-    const targetNav = nav.dataset.nav;
-    if (targetNav === "workout_editor") {
-      openWorkoutEditor();
+// ---------------- EVENT BUS ----------------
+if (typeof document !== "undefined") {
+  document.addEventListener("click", async (event) => {
+    // Quick-tap portion preset chips for liquid/semi-liquid foods
+    const amountChip = event.target.closest("[data-set-amount]");
+    if (amountChip) {
+      const val = amountChip.dataset.setAmount;
+      const inp = document.querySelector("#food-amount");
+      if (inp) {
+        inp.value = val;
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      }
       return;
     }
-    activeView = targetNav;
-    editId = null;
-    layout();
-    return;
-  }
 
-  const dateShift = event.target.closest("[data-date]");
-  if (dateShift) {
-    const next = new Date(`${activeDate}T12:00:00`);
-    next.setDate(next.getDate() + Number(dateShift.dataset.date));
-    activeDate = localDate(next);
-    layout();
-    return;
-  }
-
-  const toggleComplete = event.target.closest("[data-toggle-complete]");
-  if (toggleComplete) {
-    const d = toggleComplete.dataset.toggleComplete;
-    if (data.completedDays.includes(d)) {
-      data.completedDays = data.completedDays.filter((x) => x !== d);
-    } else {
-      data.completedDays.push(d);
+    // Modal close on backdrop or X button
+    if (event.target.closest("[data-close-modal]") || (event.target.classList && event.target.classList.contains("modal-backdrop"))) {
+      closeModal();
+      return;
     }
-    persist();
-    layout();
-    return;
-  }
+    if (event.target.closest("[data-action='reset-recovery-defaults']")) {
+      const res = commitDataUpdate((draft) => ({ ...draft, recoveryHours: {} }), {
+        actionLabel: "reset recovery defaults"
+      });
+      if (res.success) {
+        closeModal();
+        layout();
+      }
+      return;
+    }
 
-  // Hydration tracking (OpenNutriTracker)
-  const waterAddBtn = event.target.closest("[data-water-add]");
-  if (waterAddBtn) {
-    const delta = Number(waterAddBtn.dataset.waterAdd) || 0;
-    if (!data.waterLogs || typeof data.waterLogs !== "object") data.waterLogs = {};
-    data.waterLogs = updateWaterIntake(data.waterLogs, activeDate, delta);
-    persist();
-    layout();
-    return;
-  }
-
-  const action = event.target.closest("[data-action]");
-  if (action) {
-    if (action.dataset.action === "food") {
-      activeView = "food";
+    const nav = event.target.closest("[data-nav]");
+    if (nav) {
+      closeModal();
+      const targetNav = nav.dataset.nav;
+      if (targetNav === "workout_editor") {
+        openWorkoutEditor();
+        return;
+      }
+      activeView = targetNav;
       editId = null;
       layout();
-    } else if (action.dataset.action === "workout") {
-      openWorkoutEditor();
-    } else if (action.dataset.action === "manage-custom-exercises") {
-      openModal("custom_exercises_manager");
-    } else if (action.dataset.action === "close-inspect") {
-      inspectedMuscleId = null;
-      if (active3DViewer) {
-        active3DViewer.updateState({ inspectedMuscleId: null });
+      return;
+    }
+
+    const dateShift = event.target.closest("[data-date]");
+    if (dateShift) {
+      const next = new Date(`${activeDate}T12:00:00`);
+      next.setDate(next.getDate() + Number(dateShift.dataset.date));
+      const nextDate = localDate(next);
+      if (canUpdateWorkoutInPlace()) {
+        updateWorkoutDate(nextDate);
+      } else {
+        activeDate = nextDate;
+        layout();
       }
-      const cardWrap = document.getElementById("inspect-card-wrap");
-      if (cardWrap) {
-        cardWrap.innerHTML = "";
+      return;
+    }
+
+    const toggleComplete = event.target.closest("[data-toggle-complete]");
+    if (toggleComplete) {
+      const d = toggleComplete.dataset.toggleComplete;
+      const res = commitDataUpdate((draft) => {
+        const list = Array.isArray(draft.completedDays) ? draft.completedDays : [];
+        draft.completedDays = list.includes(d)
+          ? list.filter((x) => x !== d)
+          : [...list, d];
+        return draft;
+      }, { actionLabel: "update completed day" });
+      if (res.success) {
+        layout();
+      }
+      return;
+    }
+
+    // Hydration tracking (OpenNutriTracker - Step 1.2 Fluid Tap & Targeted DOM Update)
+    const waterAddBtn = event.target.closest("[data-water-add]");
+    if (waterAddBtn) {
+      const delta = Number(waterAddBtn.dataset.waterAdd) || 0;
+      const prevMl = Number(data.waterLogs?.[activeDate]) || 0;
+      const nextWaterLogs = updateWaterIntake(data.waterLogs || {}, activeDate, delta);
+      const nextMl = Number(nextWaterLogs[activeDate]) || 0;
+      const hasChanged = shouldAnnounceWaterUpdate(prevMl, nextMl, delta);
+
+      const res = commitDataUpdate((draft) => {
+        draft.waterLogs = nextWaterLogs;
+        return draft;
+      }, { actionLabel: "log water intake" });
+
+      if (!res.success) {
+        return;
+      }
+
+      // Haptic tap feedback for mobile interaction (only after persistence succeeds)
+      if (delta > 0) {
+        vibrate(25);
+      } else if (hasChanged) {
+        vibrate(15);
+      }
+
+      const card = document.getElementById("hydration-card");
+      if (card) {
+        const waterTarget = calculateWaterTarget(data.profile.weight);
+        const water = evaluateWaterProgress(data.waterLogs, activeDate, waterTarget);
+        updateHydrationCardDOM(card, water, delta, hasChanged);
       } else {
         layout();
       }
       return;
-    } else if (action.dataset.action === "manage-recovery-durations") {
-      openModal("recovery_config");
-    } else {
-      openModal(action.dataset.action);
     }
-    return;
-  }
 
-  // 3D vs 2D Anatomy View Mode Toggle
-  const anatomyDisplayToggle = event.target.closest("[data-anatomy-display]");
-  if (anatomyDisplayToggle) {
-    anatomyDisplayMode = anatomyDisplayToggle.dataset.anatomyDisplay;
-    layout();
-    return;
-  }
-
-  // Heatmap View Switcher (Front / Back)
-  const heatmapViewToggle = event.target.closest("[data-heatmap-view]");
-  if (heatmapViewToggle) {
-    heatmapAnatomyView = heatmapViewToggle.dataset.heatmapView;
-    layout();
-    return;
-  }
-
-  // Heatmap Stimulus Filter (All Sets vs Hard Sets RPE>=8)
-  const heatmapFilterBtn = event.target.closest("[data-heatmap-filter]");
-  if (heatmapFilterBtn) {
-    heatmapFilterMode = heatmapFilterBtn.dataset.heatmapFilter;
-    if (active3DViewer) {
-      const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
-      const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
-      active3DViewer.updateState({ heatmapData });
-    }
-    layout();
-    return;
-  }
-
-  // Jump to today in heatmap or sessions header
-  if (
-    event.target.id === "btn-heatmap-today" ||
-    event.target.closest("#btn-heatmap-today") ||
-    event.target.id === "btn-session-today" ||
-    event.target.closest("#btn-session-today") ||
-    event.target.closest("[data-action='go-today']")
-  ) {
-    activeDate = localDate();
-    layout();
-    return;
-  }
-
-  // Tap muscle region on SVG anatomy heatmap
-  const muscleGroup = event.target.closest("[data-muscle]");
-  if (muscleGroup) {
-    const muscleId = muscleGroup.dataset.muscle;
-    if (inspectedMuscleId === muscleId) {
-      inspectedMuscleId = null; // deselect on second tap
-    } else {
-      inspectedMuscleId = muscleId;
-    }
-    layout();
-    return;
-  }
-
-  // Progress metric switch
-  const progressMetricBtn = event.target.closest("[data-progress-metric]");
-  if (progressMetricBtn) {
-    progressMetric = progressMetricBtn.dataset.progressMetric;
-    layout();
-    return;
-  }
-
-  // Progress range switch
-  const progressRangeBtn = event.target.closest("[data-progress-range]");
-  if (progressRangeBtn) {
-    progressRange = Number(progressRangeBtn.dataset.progressRange) || 7;
-    layout();
-    return;
-  }
-
-  // Progress day selection / toggle
-  const progressDayBtn = event.target.closest("[data-progress-day]");
-  if (progressDayBtn) {
-    const tapped = progressDayBtn.dataset.progressDay;
-    selectedProgressDate = selectedProgressDate === tapped ? null : tapped;
-    layout();
-    return;
-  }
-
-  // Close progress day inspector
-  if (event.target.closest("[data-close-progress-inspect]")) {
-    selectedProgressDate = null;
-    layout();
-    return;
-  }
-
-  // Nav day directly to Today or Training tab
-  const navDay = event.target.closest("[data-nav-day]");
-  if (navDay) {
-    activeDate = navDay.dataset.date;
-    activeView = navDay.dataset.navDay;
-    editId = null;
-    layout();
-    return;
-  }
-
-  // Recovery manual display override button
-  const overrideBtn = event.target.closest("[data-recovery-override]");
-  if (overrideBtn) {
-    const muscleId = overrideBtn.dataset.recoveryOverride;
-    const targetState = overrideBtn.dataset.targetState; // "completed" | "in-progress"
-    const latest = findLatestPrimarySession(muscleId, data.workouts);
-    if (latest && latest.session) {
-      if (!data.recoveryOverrides || typeof data.recoveryOverrides !== "object") {
-        data.recoveryOverrides = {};
+    const action = event.target.closest("[data-action]");
+    if (action) {
+      if (action.dataset.action === "food") {
+        activeView = "food";
+        editId = null;
+        layout();
+      } else if (action.dataset.action === "workout") {
+        openWorkoutEditor();
+      } else if (action.dataset.action === "manage-custom-exercises") {
+        openModal("custom_exercises_manager");
+      } else if (action.dataset.action === "close-inspect") {
+        inspectedMuscleId = null;
+        if (active3DViewer) {
+          active3DViewer.updateState({ inspectedMuscleId: null });
+        }
+        const svgEl = document.querySelector(".anatomy-svg");
+        if (svgEl) {
+          const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
+          const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+          updateAnatomySvg(svgEl, heatmapData ? heatmapData.muscles : {}, { selectedMuscle: null });
+        }
+        const cardWrap = document.getElementById("inspect-card-wrap");
+        if (cardWrap) {
+          cardWrap.innerHTML = "";
+        } else {
+          layout();
+        }
+        return;
+      } else if (action.dataset.action === "manage-recovery-durations") {
+        openModal("recovery_config");
+      } else {
+        openModal(action.dataset.action);
       }
-      data.recoveryOverrides[muscleId] = {
-        state: targetState,
-        latestWorkoutId: latest.session.id,
-        updatedAt: new Date().toISOString()
-      };
-      persist();
+      return;
+    }
+
+    // 3D vs 2D Anatomy View Mode Toggle
+    const anatomyDisplayToggle = event.target.closest("[data-anatomy-display]");
+    if (anatomyDisplayToggle) {
+      anatomyDisplayMode = anatomyDisplayToggle.dataset.anatomyDisplay;
       layout();
+      return;
     }
-    return;
-  }
 
-  // Recovery revert override button
-  const revertBtn = event.target.closest("[data-recovery-revert]");
-  if (revertBtn) {
-    const muscleId = revertBtn.dataset.recoveryRevert;
-    if (data.recoveryOverrides && data.recoveryOverrides[muscleId]) {
-      delete data.recoveryOverrides[muscleId];
-      persist();
-      layout();
-    }
-    return;
-  }
-
-  const editFood = event.target.closest("[data-edit-food]");
-  if (editFood) {
-    editId = editFood.dataset.editFood;
-    activeView = "food";
-    layout();
-    return;
-  }
-
-  const deleteFood = event.target.closest("[data-delete-food]");
-  if (deleteFood && confirm("Delete this food entry?")) {
-    const entry = data.entries.find((x) => x.id === deleteFood.dataset.deleteFood);
-    if (entry?.photoId) deleteAttachment(entry.photoId);
-    data.entries = data.entries.filter((x) => x.id !== deleteFood.dataset.deleteFood);
-    persist();
-    layout();
-    return;
-  }
-
-  const editMeasurement = event.target.closest("[data-edit-measurement]");
-  if (editMeasurement) {
-    openModal("measurement", editMeasurement.dataset.editMeasurement);
-    return;
-  }
-
-  const deleteMeasurement = event.target.closest("[data-delete-measurement]");
-  if (deleteMeasurement && confirm("Delete this measurement record?")) {
-    data.measurements = data.measurements.filter((x) => x.id !== deleteMeasurement.dataset.deleteMeasurement);
-    persist();
-    layout();
-    return;
-  }
-
-  const editWorkout = event.target.closest("[data-edit-workout]");
-  if (editWorkout) {
-    openWorkoutEditor(editWorkout.dataset.editWorkout);
-    return;
-  }
-
-  const deleteWorkout = event.target.closest("[data-delete-workout]");
-  if (deleteWorkout && confirm("Delete this training record?")) {
-    data.workouts = data.workouts.filter((x) => x.id !== deleteWorkout.dataset.deleteWorkout);
-    persist();
-    layout();
-    return;
-  }
-
-  // --- Phase 1 Training Editor Clicks ---
-  if (event.target.id === "btn-open-exercise-picker") {
-    activePickerCategory = "All";
-    pickerSearchQuery = "";
-    openModal("exercise_picker");
-    return;
-  }
-
-  const pickItem = event.target.closest("[data-pick-exercise-id]");
-  if (pickItem) {
-    const exId = pickItem.dataset.pickExerciseId;
-    const isCustom = pickItem.dataset.isCustom === "true";
-    const sourceList = isCustom ? (data.customExercises || []) : BUILT_IN_EXERCISES;
-    const found = sourceList.find((x) => x.id === exId);
-    if (found && editingWorkoutSession) {
-      if (!Array.isArray(editingWorkoutSession.exercises)) {
-        editingWorkoutSession.exercises = [];
-      }
-      editingWorkoutSession.exercises.push({
-        id: uid(),
-        exerciseId: found.id,
-        name: found.name,
-        category: found.category || "General",
-        isCustom,
-        muscleMapping: {
-          primary: [...(found.defaultPrimary || [])],
-          secondary: [...(found.defaultSecondary || [])]
-        },
-        sets: [
-          { id: uid(), reps: "", weight: "", effort: "" }
-        ]
-      });
-      document.querySelector(".modal-backdrop")?.remove();
-      layout();
-    }
-    return;
-  }
-
-  const pickerCatBtn = event.target.closest("[data-picker-cat]");
-  if (pickerCatBtn) {
-    activePickerCategory = pickerCatBtn.dataset.pickerCat;
-    openModal("exercise_picker");
-    return;
-  }
-
-  // Rest timer controls
-  const timerAddBtn = event.target.closest("[data-timer-add]");
-  if (timerAddBtn) {
-    const secs = Number(timerAddBtn.dataset.timerAdd) || 30;
-    startRestTimer(restTimerSeconds + secs);
-    const displayEl = document.querySelector("#rest-timer-display");
-    if (displayEl) displayEl.textContent = formatTimerSec(restTimerSeconds);
-    return;
-  }
-
-  if (event.target.closest("[data-timer-reset]")) {
-    if (restTimerInterval) {
-      clearInterval(restTimerInterval);
-      restTimerInterval = null;
-    }
-    restTimerSeconds = 0;
-    const displayEl = document.querySelector("#rest-timer-display");
-    if (displayEl) displayEl.textContent = formatTimerSec(0);
-    return;
-  }
-
-  // Suggest next progression target
-  const suggestProgressionBtn = event.target.closest("[data-suggest-progression]");
-  if (suggestProgressionBtn) {
-    const exIdx = Number(suggestProgressionBtn.dataset.suggestProgression);
-    if (editingWorkoutSession?.exercises?.[exIdx]) {
-      const ex = editingWorkoutSession.exercises[exIdx];
-      const prescription = suggestNextPrescription(data.workouts, ex.name, "linear");
-      if (prescription) {
-        if (!Array.isArray(ex.sets)) ex.sets = [];
-        ex.sets.push({
-          id: uid(),
-          reps: prescription.suggestedReps,
-          weight: prescription.suggestedWeight,
-          effort: "RPE 8"
+    // Heatmap View Switcher (Front / Back)
+    const heatmapViewToggle = event.target.closest("[data-heatmap-view]");
+    if (heatmapViewToggle) {
+      heatmapAnatomyView = heatmapViewToggle.dataset.heatmapView;
+      const svgWrap = document.querySelector(".heatmap-svg-wrap");
+      const toggleButtons = document.querySelectorAll("[data-heatmap-view]");
+      if (svgWrap && toggleButtons.length > 0) {
+        toggleButtons.forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.heatmapView === heatmapAnatomyView);
         });
-        alert(`Target Suggested for ${ex.name}:\n${prescription.suggestedWeight} kg × ${prescription.suggestedReps} reps\n${prescription.reason}`);
-        layout();
+        const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
+        const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+        const muscleMap = heatmapData ? heatmapData.muscles : {};
+        svgWrap.innerHTML = heatmapAnatomyView === "posterior"
+          ? renderPosteriorSvg(muscleMap, { selectedMuscle: inspectedMuscleId })
+          : renderAnteriorSvg(muscleMap, { selectedMuscle: inspectedMuscleId });
+        return;
       }
-    }
-    return;
-  }
-
-  // Barbell Plate Calculator modal trigger
-  const showPlatesBtn = event.target.closest("[data-show-plates]");
-  if (showPlatesBtn) {
-    activePlateExerciseIndex = Number(showPlatesBtn.dataset.showPlates);
-    const ex = editingWorkoutSession?.exercises?.[activePlateExerciseIndex];
-    const firstSetWeight = Number(ex?.sets?.[0]?.weight) || 60;
-    plateCalcTargetWeight = firstSetWeight > 0 ? firstSetWeight : 60;
-    openModal("plate_calculator");
-    return;
-  }
-
-  // Plate Calculator target adjustment (+/- stepper)
-  const calcAdjustBtn = event.target.closest("[data-calc-plates-adjust]");
-  if (calcAdjustBtn) {
-    const delta = Number(calcAdjustBtn.dataset.calcPlatesAdjust) || 0;
-    plateCalcTargetWeight = Math.max(20, Math.min(500, plateCalcTargetWeight + delta));
-    openModal("plate_calculator");
-    return;
-  }
-
-  // Plate Calculator: Apply weight to first set
-  const applyPlateBtn = event.target.closest("[data-apply-plate-weight]");
-  if (applyPlateBtn) {
-    const exIdx = Number(applyPlateBtn.dataset.applyPlateWeight);
-    if (editingWorkoutSession?.exercises?.[exIdx]) {
-      const sets = editingWorkoutSession.exercises[exIdx].sets;
-      if (sets && sets.length > 0) {
-        sets[0].weight = plateCalcTargetWeight;
-      }
-      document.querySelector(".modal-backdrop")?.remove();
       layout();
+      return;
     }
-    return;
-  }
 
-  // Auto-generate Warmup Sets (Wendler 5/3/1 pyramid ramp)
-  const addWarmupBtn = event.target.closest("[data-add-warmup]") || event.target.closest("[data-add-plates-warmup]");
-  if (addWarmupBtn) {
-    const exIdx = Number(addWarmupBtn.dataset.addWarmup || addWarmupBtn.dataset.addPlatesWarmup);
-    if (editingWorkoutSession?.exercises?.[exIdx]) {
-      const ex = editingWorkoutSession.exercises[exIdx];
-      const targetWeight = Number(ex.sets?.[0]?.weight) || plateCalcTargetWeight || 60;
-      const warmupSets = generateWarmupSets(targetWeight, "standard", 20, 2.5);
-      if (warmupSets.length === 0) {
-        alert("Target weight is too close to or below bar weight (20kg) to generate warmup sets.");
+    // Heatmap Stimulus Filter (All Sets vs Hard Sets RPE>=8)
+    const heatmapFilterBtn = event.target.closest("[data-heatmap-filter]");
+    if (heatmapFilterBtn) {
+      const newFilter = heatmapFilterBtn.dataset.heatmapFilter;
+      if (canUpdateWorkoutInPlace()) {
+        updateWorkoutFilterMode(newFilter);
       } else {
-        const newSets = warmupSets.map((ws) => ({
-          id: uid(),
-          weight: ws.weight,
-          reps: ws.reps,
-          effort: "Warmup"
-        }));
-        ex.sets = [...newSets, ...(ex.sets || [])];
-        document.querySelector(".modal-backdrop")?.remove();
+        heatmapFilterMode = newFilter;
         layout();
       }
+      return;
     }
-    return;
-  }
 
-  const addSetBtn = event.target.closest("[data-add-set]");
-  if (addSetBtn) {
-    const exIdx = Number(addSetBtn.dataset.addSet);
-    if (editingWorkoutSession?.exercises?.[exIdx]) {
-      const prevSets = editingWorkoutSession.exercises[exIdx].sets || [];
-      const lastSet = prevSets[prevSets.length - 1];
-      editingWorkoutSession.exercises[exIdx].sets.push({
-        id: uid(),
-        reps: lastSet?.reps !== undefined ? lastSet.reps : "",
-        weight: lastSet?.weight !== undefined ? lastSet.weight : "",
-        effort: ""
-      });
-      layout();
+    // Jump to today in heatmap or sessions header
+    if (
+      event.target.id === "btn-heatmap-today" ||
+      event.target.closest("#btn-heatmap-today") ||
+      event.target.id === "btn-session-today" ||
+      event.target.closest("#btn-session-today") ||
+      event.target.closest("[data-action='go-today']")
+    ) {
+      const today = localDate();
+      if (canUpdateWorkoutInPlace()) {
+        updateWorkoutDate(today);
+      } else {
+        activeDate = today;
+        layout();
+      }
+      return;
     }
-    return;
-  }
 
-  const removeSetBtn = event.target.closest("[data-remove-set]");
-  if (removeSetBtn) {
-    const [exIdxStr, setIdxStr] = removeSetBtn.dataset.removeSet.split(",");
-    const exIdx = Number(exIdxStr);
-    const setIdx = Number(setIdxStr);
-    if (editingWorkoutSession?.exercises?.[exIdx]?.sets) {
-      editingWorkoutSession.exercises[exIdx].sets.splice(setIdx, 1);
-      layout();
-    }
-    return;
-  }
-
-  const removeExBtn = event.target.closest("[data-remove-exercise]");
-  if (removeExBtn) {
-    const exIdx = Number(removeExBtn.dataset.removeExercise);
-    if (editingWorkoutSession?.exercises) {
-      editingWorkoutSession.exercises.splice(exIdx, 1);
-      layout();
-    }
-    return;
-  }
-
-  const editMusclesBtn = event.target.closest("[data-edit-exercise-muscles]");
-  if (editMusclesBtn) {
-    editingExerciseMusclesIndex = Number(editMusclesBtn.dataset.editExerciseMuscles);
-    openModal("muscle_mapping");
-    return;
-  }
-
-  if (event.target.id === "btn-save-muscle-mapping") {
-    const exIdx = Number(event.target.dataset.exIdx);
-    if (editingWorkoutSession?.exercises?.[exIdx]) {
-      const primary = [];
-      const secondary = [];
-      const selects = document.querySelectorAll("[data-muscle-role-select]");
-      selects.forEach((sel) => {
-        const mId = sel.dataset.muscleRoleSelect;
-        if (sel.value === "primary") primary.push(mId);
-        else if (sel.value === "secondary") secondary.push(mId);
-      });
-      editingWorkoutSession.exercises[exIdx].muscleMapping = { primary, secondary };
-      document.querySelector(".modal-backdrop")?.remove();
-      layout();
-    }
-    return;
-  }
-
-  if (event.target.id === "btn-create-custom-ex" || event.target.id === "btn-show-add-custom-form") {
-    editingCustomExerciseId = null;
-    openModal("custom_exercise_form");
-    return;
-  }
-
-  const editCeBtn = event.target.closest("[data-edit-ce-id]");
-  if (editCeBtn) {
-    editingCustomExerciseId = editCeBtn.dataset.editCeId;
-    openModal("custom_exercise_form");
-    return;
-  }
-
-  const deleteCeBtn = event.target.closest("[data-delete-ce-id]");
-  if (deleteCeBtn && confirm("Delete this custom exercise definition? (Existing workout records will not be altered)")) {
-    const ceId = deleteCeBtn.dataset.deleteCeId;
-    data.customExercises = (data.customExercises || []).filter((c) => c.id !== ceId);
-    persist();
-    openModal("custom_exercises_manager");
-    return;
-  }
-
-  const exportBtn = event.target.closest("[data-export]");
-  if (exportBtn) {
-    const type = exportBtn.dataset.export;
-    if (type === "json") {
-      download(`lean-mode-backup-${localDate()}.json`, JSON.stringify(data, null, 2), "application/json");
-    } else if (type === "foods") {
-      download(`lean-mode-foods-${localDate()}.csv`, csv(data.entries), "text/csv");
-    } else if (type === "workouts") {
-      download(`lean-mode-workouts-${localDate()}.csv`, csv(data.workouts), "text/csv");
-    } else if (type === "measurements") {
-      download(`lean-mode-measurements-${localDate()}.csv`, csv(data.measurements), "text/csv");
-    }
-    return;
-  }
-
-  if (event.target.id === "toggle-cardio-insight") {
-    const panel = document.querySelector("#cardio-insight-panel");
-    if (panel) panel.classList.toggle("hidden");
-    return;
-  }
-
-  if (event.target.id === "remove-photo") {
-    pendingPhotoData = "REMOVE";
-    document.querySelector("#photo-preview-wrap")?.classList.add("hidden");
-    const preview = document.querySelector("#photo-preview");
-    if (preview) preview.src = "";
-    document.querySelector("#photo-picker-label").textContent = "Attach meal photo (stays on device)";
-    return;
-  }
-
-  if (event.target.closest("[data-reset]") && confirm("This permanently removes all local LEAN MODE data. Continue?")) {
-    data = {
-      version: 2,
-      profile: { ...DEFAULT_PROFILE },
-      entries: [],
-      measurements: [],
-      workouts: [],
-      customFoods: [],
-      completedDays: []
-    };
-    persist();
-    activeView = "today";
-    layout();
-    return;
-  }
-
-  // Backup Merge vs Replace handlers
-  const fileInput = document.querySelector("#import-file");
-  if (fileInput && fileInput.files && fileInput.files[0]) {
-    if (event.target.id === "btn-merge-import") {
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const parsed = JSON.parse(reader.result);
-          const validation = validateBackup(parsed);
-          if (!validation.valid) {
-            alert("Backup validation failed: " + validation.error);
-            return;
-          }
-          data = mergeData(data, parsed);
-          persist();
-          alert("Backup merged successfully without duplicates.");
-          activeView = "today";
-          layout();
-        } catch (e) {
-          alert("Invalid backup file: " + e.message);
+    // Tap muscle region on SVG anatomy heatmap
+    const muscleGroup = event.target.closest("[data-muscle]");
+    if (muscleGroup) {
+      const muscleId = muscleGroup.dataset.muscle;
+      if (inspectedMuscleId === muscleId) {
+        inspectedMuscleId = null; // deselect on second tap
+      } else {
+        inspectedMuscleId = muscleId;
+      }
+      const svgEl = document.querySelector(".anatomy-svg");
+      if (svgEl) {
+        const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
+        const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
+        updateAnatomySvg(svgEl, heatmapData ? heatmapData.muscles : {}, { selectedMuscle: inspectedMuscleId });
+        const cardWrap = document.getElementById("inspect-card-wrap");
+        if (cardWrap) {
+          cardWrap.innerHTML = renderInspectCard(inspectedMuscleId, heatmapData);
         }
-      };
-      reader.readAsText(fileInput.files[0]);
+        return;
+      }
+      layout();
       return;
     }
 
-    if (event.target.id === "btn-replace-import") {
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const parsed = JSON.parse(reader.result);
-          const validation = validateBackup(parsed);
-          if (!validation.valid) {
-            alert("Backup validation failed: " + validation.error);
-            return;
+    // Progress metric switch
+    const progressMetricBtn = event.target.closest("[data-progress-metric]");
+    if (progressMetricBtn) {
+      progressMetric = progressMetricBtn.dataset.progressMetric;
+      layout();
+      return;
+    }
+
+    // Progress range switch
+    const progressRangeBtn = event.target.closest("[data-progress-range]");
+    if (progressRangeBtn) {
+      progressRange = Number(progressRangeBtn.dataset.progressRange) || 7;
+      layout();
+      return;
+    }
+
+    // Progress day selection / toggle
+    const progressDayBtn = event.target.closest("[data-progress-day]");
+    if (progressDayBtn) {
+      const tapped = progressDayBtn.dataset.progressDay;
+      selectedProgressDate = selectedProgressDate === tapped ? null : tapped;
+      layout();
+      return;
+    }
+
+    // Close progress day inspector
+    if (event.target.closest("[data-close-progress-inspect]")) {
+      selectedProgressDate = null;
+      layout();
+      return;
+    }
+
+    // Nav day directly to Today or Training tab
+    const navDay = event.target.closest("[data-nav-day]");
+    if (navDay) {
+      const targetDate = navDay.dataset.date;
+      const targetView = navDay.dataset.navDay;
+      editId = null;
+      if (targetView === "workouts" && canUpdateWorkoutInPlace()) {
+        updateWorkoutDate(targetDate);
+      } else {
+        activeDate = targetDate;
+        activeView = targetView;
+        layout();
+      }
+      return;
+    }
+
+    // Recovery manual display override button
+    const overrideBtn = event.target.closest("[data-recovery-override]");
+    if (overrideBtn) {
+      const muscleId = overrideBtn.dataset.recoveryOverride;
+      const targetState = overrideBtn.dataset.targetState; // "completed" | "in-progress"
+      const latest = findLatestPrimarySession(muscleId, data.workouts);
+      if (latest && latest.session) {
+        const res = commitDataUpdate((draft) => {
+          if (!draft.recoveryOverrides || typeof draft.recoveryOverrides !== "object") {
+            draft.recoveryOverrides = {};
           }
-          if (!confirm("Warning: This will REPLACE all current records with the validated backup file. Existing data will be overwritten. Proceed?")) return;
-          data = mergeData(blankData(), parsed);
-          persist();
-          alert("Backup restored successfully.");
-          activeView = "today";
-          layout();
-        } catch (e) {
-          alert("Invalid backup file: " + e.message);
-        }
-      };
-      reader.readAsText(fileInput.files[0]);
+          draft.recoveryOverrides[muscleId] = {
+            state: targetState,
+            latestWorkoutId: latest.session.id,
+            updatedAt: new Date().toISOString()
+          };
+          return draft;
+        }, { actionLabel: "update recovery state" });
+        if (res.success) layout();
+      }
       return;
     }
-  }
 
-  // Multi-app CSV Import (Hevy, Strong, FitNotes)
-  const csvFileInput = document.querySelector("#import-csv-file");
-  if (event.target.id === "btn-import-csv") {
-    if (!csvFileInput || !csvFileInput.files || !csvFileInput.files[0]) {
-      alert("Please choose a CSV file first.");
+    // Recovery revert override button
+    const revertBtn = event.target.closest("[data-recovery-revert]");
+    if (revertBtn) {
+      const muscleId = revertBtn.dataset.recoveryRevert;
+      if (data.recoveryOverrides && data.recoveryOverrides[muscleId]) {
+        const res = commitDataUpdate((draft) => {
+          if (draft.recoveryOverrides) {
+            delete draft.recoveryOverrides[muscleId];
+          }
+          return draft;
+        }, { actionLabel: "revert recovery state" });
+        if (res.success) layout();
+      }
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const result = importWorkoutCSV(reader.result, data.customExercises);
-        if (result.workouts.length === 0) {
-          alert("No valid workout sessions could be found or imported from this CSV.");
+
+    const editFood = event.target.closest("[data-edit-food]");
+    if (editFood) {
+      editId = editFood.dataset.editFood;
+      activeView = "food";
+      layout();
+      return;
+    }
+
+    const deleteFood = event.target.closest("[data-delete-food]");
+    if (deleteFood && confirm("Delete this food entry?")) {
+      const entryId = deleteFood.dataset.deleteFood;
+      const entry = data.entries.find((x) => x.id === entryId);
+      const targetPhotoId = entry?.photoId;
+
+      // 1. Food-entry persistence operation first (atomic; rolls back if save fails)
+      const res = commitDataUpdate((draft) => {
+        draft.entries = (draft.entries || []).filter((x) => x.id !== entryId);
+        return draft;
+      }, { actionLabel: "delete food entry" });
+
+      if (!res.success) {
+        return;
+      }
+
+      layout();
+
+      // 2. Only after entry deletion succeeds, check remaining references
+      if (targetPhotoId) {
+        const remainingRefs = countAttachmentReferences(targetPhotoId, data.entries);
+        if (remainingRefs === 0) {
+          try {
+            await deleteAttachment(targetPhotoId);
+          } catch (err) {
+            console.warn("Failed to delete unreferenced attachment after entry deletion:", err);
+          }
+        }
+      }
+      return;
+    }
+
+    const editMeasurement = event.target.closest("[data-edit-measurement]");
+    if (editMeasurement) {
+      openModal("measurement", editMeasurement.dataset.editMeasurement);
+      return;
+    }
+
+    const deleteMeasurement = event.target.closest("[data-delete-measurement]");
+    if (deleteMeasurement && confirm("Delete this measurement record?")) {
+      const mId = deleteMeasurement.dataset.deleteMeasurement;
+      const res = commitDataUpdate((draft) => {
+        draft.measurements = (draft.measurements || []).filter((x) => x.id !== mId);
+        return draft;
+      }, { actionLabel: "delete measurement record" });
+      if (res.success) layout();
+      return;
+    }
+
+    const editWorkout = event.target.closest("[data-edit-workout]");
+    if (editWorkout) {
+      openWorkoutEditor(editWorkout.dataset.editWorkout);
+      return;
+    }
+
+    const deleteWorkout = event.target.closest("[data-delete-workout]");
+    if (deleteWorkout && confirm("Delete this training record?")) {
+      const wId = deleteWorkout.dataset.deleteWorkout;
+      const res = commitDataUpdate((draft) => {
+        draft.workouts = (draft.workouts || []).filter((x) => x.id !== wId);
+        return draft;
+      }, { actionLabel: "delete training record" });
+      if (!res.success) return;
+      if (canUpdateWorkoutInPlace()) {
+        updateWorkoutDate(activeDate);
+      } else {
+        layout();
+      }
+      return;
+    }
+
+    // --- Phase 1 Training Editor Clicks ---
+    if (event.target.id === "btn-open-exercise-picker") {
+      activePickerCategory = "All";
+      pickerSearchQuery = "";
+      openModal("exercise_picker");
+      return;
+    }
+
+    const pickItem = event.target.closest("[data-pick-exercise-id]");
+    if (pickItem) {
+      const exId = pickItem.dataset.pickExerciseId;
+      const isCustom = pickItem.dataset.isCustom === "true";
+      const sourceList = isCustom ? (data.customExercises || []) : BUILT_IN_EXERCISES;
+      const found = sourceList.find((x) => x.id === exId);
+      if (found && editingWorkoutSession) {
+        if (!Array.isArray(editingWorkoutSession.exercises)) {
+          editingWorkoutSession.exercises = [];
+        }
+        editingWorkoutSession.exercises.push({
+          id: uid(),
+          exerciseId: found.id,
+          name: found.name,
+          category: found.category || "General",
+          isCustom,
+          muscleMapping: {
+            primary: [...(found.defaultPrimary || [])],
+            secondary: [...(found.defaultSecondary || [])]
+          },
+          sets: [
+            { id: uid(), reps: "", weight: "", effort: "" }
+          ]
+        });
+        closeModal();
+        layout();
+      }
+      return;
+    }
+
+    const pickerCatBtn = event.target.closest("[data-picker-cat]");
+    if (pickerCatBtn) {
+      activePickerCategory = pickerCatBtn.dataset.pickerCat;
+      openModal("exercise_picker");
+      return;
+    }
+
+    // Rest timer controls
+    const timerAddBtn = event.target.closest("[data-timer-add]");
+    if (timerAddBtn) {
+      const secs = Number(timerAddBtn.dataset.timerAdd) || 30;
+      startRestTimer(restTimerSeconds + secs);
+      const displayEl = document.querySelector("#rest-timer-display");
+      if (displayEl) displayEl.textContent = formatTimerSec(restTimerSeconds);
+      return;
+    }
+
+    if (event.target.closest("[data-timer-reset]")) {
+      if (restTimerInterval) {
+        clearInterval(restTimerInterval);
+        restTimerInterval = null;
+      }
+      restTimerSeconds = 0;
+      const displayEl = document.querySelector("#rest-timer-display");
+      if (displayEl) displayEl.textContent = formatTimerSec(0);
+      return;
+    }
+
+    // Suggest next progression target
+    const suggestProgressionBtn = event.target.closest("[data-suggest-progression]");
+    if (suggestProgressionBtn) {
+      const exIdx = Number(suggestProgressionBtn.dataset.suggestProgression);
+      if (editingWorkoutSession?.exercises?.[exIdx]) {
+        const ex = editingWorkoutSession.exercises[exIdx];
+        const prescription = suggestNextPrescription(data.workouts, ex.name, "linear");
+        if (prescription) {
+          if (!Array.isArray(ex.sets)) ex.sets = [];
+          ex.sets.push({
+            id: uid(),
+            reps: prescription.suggestedReps,
+            weight: prescription.suggestedWeight,
+            effort: "RPE 8"
+          });
+          alert(`Target Suggested for ${ex.name}:\n${prescription.suggestedWeight} kg × ${prescription.suggestedReps} reps\n${prescription.reason}`);
+          layout();
+        }
+      }
+      return;
+    }
+
+    // Barbell Plate Calculator modal trigger
+    const showPlatesBtn = event.target.closest("[data-show-plates]");
+    if (showPlatesBtn) {
+      activePlateExerciseIndex = Number(showPlatesBtn.dataset.showPlates);
+      const ex = editingWorkoutSession?.exercises?.[activePlateExerciseIndex];
+      const firstSetWeight = Number(ex?.sets?.[0]?.weight) || 60;
+      plateCalcTargetWeight = firstSetWeight > 0 ? firstSetWeight : 60;
+      openModal("plate_calculator");
+      return;
+    }
+
+    // Plate Calculator target adjustment (+/- stepper)
+    const calcAdjustBtn = event.target.closest("[data-calc-plates-adjust]");
+    if (calcAdjustBtn) {
+      const delta = Number(calcAdjustBtn.dataset.calcPlatesAdjust) || 0;
+      plateCalcTargetWeight = Math.max(20, Math.min(500, plateCalcTargetWeight + delta));
+      openModal("plate_calculator");
+      return;
+    }
+
+    // Plate Calculator: Apply weight to first set
+    const applyPlateBtn = event.target.closest("[data-apply-plate-weight]");
+    if (applyPlateBtn) {
+      const exIdx = Number(applyPlateBtn.dataset.applyPlateWeight);
+      if (editingWorkoutSession?.exercises?.[exIdx]) {
+        const sets = editingWorkoutSession.exercises[exIdx].sets;
+        if (sets && sets.length > 0) {
+          sets[0].weight = plateCalcTargetWeight;
+        }
+        closeModal();
+        layout();
+      }
+      return;
+    }
+
+    // Auto-generate Warmup Sets (Wendler 5/3/1 pyramid ramp)
+    const addWarmupBtn = event.target.closest("[data-add-warmup]") || event.target.closest("[data-add-plates-warmup]");
+    if (addWarmupBtn) {
+      const exIdx = Number(addWarmupBtn.dataset.addWarmup || addWarmupBtn.dataset.addPlatesWarmup);
+      if (editingWorkoutSession?.exercises?.[exIdx]) {
+        const ex = editingWorkoutSession.exercises[exIdx];
+        const targetWeight = Number(ex.sets?.[0]?.weight) || plateCalcTargetWeight || 60;
+        const warmupSets = generateWarmupSets(targetWeight, "standard", 20, 2.5);
+        if (warmupSets.length === 0) {
+          alert("Target weight is too close to or below bar weight (20kg) to generate warmup sets.");
+        } else {
+          const newSets = warmupSets.map((ws) => ({
+            id: uid(),
+            weight: ws.weight,
+            reps: ws.reps,
+            effort: "Warmup"
+          }));
+          ex.sets = [...newSets, ...(ex.sets || [])];
+          closeModal();
+          layout();
+        }
+      }
+      return;
+    }
+
+    const addSetBtn = event.target.closest("[data-add-set]");
+    if (addSetBtn) {
+      const exIdx = Number(addSetBtn.dataset.addSet);
+      if (editingWorkoutSession?.exercises?.[exIdx]) {
+        const prevSets = editingWorkoutSession.exercises[exIdx].sets || [];
+        const lastSet = prevSets[prevSets.length - 1];
+        editingWorkoutSession.exercises[exIdx].sets.push({
+          id: uid(),
+          reps: lastSet?.reps !== undefined ? lastSet.reps : "",
+          weight: lastSet?.weight !== undefined ? lastSet.weight : "",
+          effort: ""
+        });
+        layout();
+      }
+      return;
+    }
+
+    const removeSetBtn = event.target.closest("[data-remove-set]");
+    if (removeSetBtn) {
+      const [exIdxStr, setIdxStr] = removeSetBtn.dataset.removeSet.split(",");
+      const exIdx = Number(exIdxStr);
+      const setIdx = Number(setIdxStr);
+      if (editingWorkoutSession?.exercises?.[exIdx]?.sets) {
+        editingWorkoutSession.exercises[exIdx].sets.splice(setIdx, 1);
+        layout();
+      }
+      return;
+    }
+
+    const removeExBtn = event.target.closest("[data-remove-exercise]");
+    if (removeExBtn) {
+      const exIdx = Number(removeExBtn.dataset.removeExercise);
+      if (editingWorkoutSession?.exercises) {
+        editingWorkoutSession.exercises.splice(exIdx, 1);
+        layout();
+      }
+      return;
+    }
+
+    const editMusclesBtn = event.target.closest("[data-edit-exercise-muscles]");
+    if (editMusclesBtn) {
+      editingExerciseMusclesIndex = Number(editMusclesBtn.dataset.editExerciseMuscles);
+      openModal("muscle_mapping");
+      return;
+    }
+
+    if (event.target.id === "btn-save-muscle-mapping") {
+      const exIdx = Number(event.target.dataset.exIdx);
+      if (editingWorkoutSession?.exercises?.[exIdx]) {
+        const primary = [];
+        const secondary = [];
+        const selects = document.querySelectorAll("[data-muscle-role-select]");
+        selects.forEach((sel) => {
+          const mId = sel.dataset.muscleRoleSelect;
+          if (sel.value === "primary") primary.push(mId);
+          else if (sel.value === "secondary") secondary.push(mId);
+        });
+        editingWorkoutSession.exercises[exIdx].muscleMapping = { primary, secondary };
+        closeModal();
+        layout();
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-create-custom-ex" || event.target.id === "btn-show-add-custom-form") {
+      editingCustomExerciseId = null;
+      openModal("custom_exercise_form");
+      return;
+    }
+
+    const editCeBtn = event.target.closest("[data-edit-ce-id]");
+    if (editCeBtn) {
+      editingCustomExerciseId = editCeBtn.dataset.editCeId;
+      openModal("custom_exercise_form");
+      return;
+    }
+
+    const deleteCeBtn = event.target.closest("[data-delete-ce-id]");
+    if (deleteCeBtn && confirm("Delete this custom exercise definition? (Existing workout records will not be altered)")) {
+      const ceId = deleteCeBtn.dataset.deleteCeId;
+      const res = commitDataUpdate((draft) => {
+        draft.customExercises = (draft.customExercises || []).filter((c) => c.id !== ceId);
+        return draft;
+      }, { actionLabel: "delete custom exercise" });
+      if (res.success) {
+        openModal("custom_exercises_manager");
+      }
+      return;
+    }
+
+    const exportBtn = event.target.closest("[data-export]");
+    if (exportBtn) {
+      const type = exportBtn.dataset.export;
+      if (type === "json") {
+        download(`lean-mode-backup-${localDate()}.json`, JSON.stringify(data, null, 2), "application/json");
+      } else if (type === "full-json") {
+        try {
+          const allAttachments = await getAllAttachments();
+          const attachmentCount = Object.keys(allAttachments).length;
+          let approxBytes = 0;
+          for (const item of Object.values(allAttachments)) {
+            approxBytes += (item.data ? item.data.length : 0) + 120;
+          }
+          const approxMb = (approxBytes / (1024 * 1024)).toFixed(2);
+
+          const confirmed = confirm(
+            `Full Backup contains ${attachmentCount} meal photo(s) (approx. ${approxMb} MB).\n` +
+            `Generating this export may require substantial browser memory.\n\n` +
+            `Continue generating full backup?`
+          );
+          if (!confirmed) return;
+
+          const fullBackupPayload = {
+            ...data,
+            version: CURRENT_SCHEMA_VERSION,
+            attachments: allAttachments
+          };
+
+          const jsonStr = JSON.stringify(fullBackupPayload, null, 2);
+          const blob = new Blob([jsonStr], { type: "application/json" });
+          const objectUrl = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = objectUrl;
+          link.download = `lean-mode-full-backup-${localDate()}.json`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        } catch (err) {
+          alert("Failed to export full backup: " + err.message);
+        }
+      } else if (type === "foods") {
+        download(`lean-mode-foods-${localDate()}.csv`, csv(data.entries), "text/csv");
+      } else if (type === "workouts") {
+        download(`lean-mode-workouts-${localDate()}.csv`, csv(data.workouts), "text/csv");
+      } else if (type === "measurements") {
+        download(`lean-mode-measurements-${localDate()}.csv`, csv(data.measurements), "text/csv");
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-export-corrupt-raw") {
+      const raw = getRawStoredData();
+      if (raw === null || raw === undefined) {
+        alert("No preserved raw storage data found to export.");
+        return;
+      }
+      download(`lean-mode-raw-recovery-${localDate()}.txt`, String(raw), "text/plain");
+      return;
+    }
+
+    if (event.target.id === "btn-create-snapshot") {
+      const res = createRecoverySnapshot(data, "manual");
+      if (res.success) {
+        alert(
+          res.skipped
+            ? `An up-to-date emergency snapshot already exists (${res.timestamp}).`
+            : `Emergency recovery snapshot saved (${res.timestamp}).`
+        );
+        layout();
+      } else {
+        alert("Snapshot creation failed: " + res.error);
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-restore-snapshot") {
+      if (!confirm("Restore data from the latest saved emergency snapshot? Meal photos in IndexedDB will not be deleted. Continue?")) {
+        return;
+      }
+      const res = restoreRecoverySnapshot();
+      if (res.success) {
+        data = res.data;
+        lastSaveError = null;
+        alert(`Data restored from snapshot (${res.timestamp}).`);
+        activeView = "today";
+        layout();
+      } else {
+        alert("Failed to restore snapshot: " + res.error);
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-discard-corrupt-reset") {
+      if (!confirm("Warning: This discards the corrupted localStorage payload and starts fresh. Export Raw Data first if you want a copy. IndexedDB meal photos will NOT be deleted. Continue?")) {
+        return;
+      }
+      const res = discardCorruptedDataAndReset();
+      if (res.success) {
+        data = res.data;
+        lastSaveError = null;
+        activeView = "today";
+        layout();
+      } else {
+        alert("Failed to reset storage: " + res.error);
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-dismiss-save-error") {
+      lastSaveError = null;
+      updateStorageBannerInPlace();
+      return;
+    }
+
+    if (event.target.id === "btn-check-attachments") {
+      const resEl = document.querySelector("#photo-diagnostics-results");
+      if (resEl) {
+        resEl.classList.remove("hidden");
+        resEl.innerHTML = "Scanning local photo storage...";
+        try {
+          const diag = await getAttachmentDiagnostics(data.entries);
+          if (!diag.isAvailable) {
+            resEl.innerHTML = `<p style="color:#ef4444; margin:4px 0;">IndexedDB is unavailable or encountered an error.</p>`;
+          } else {
+            resEl.innerHTML = `
+              <ul style="list-style:none; padding-left:0; margin:6px 0; line-height:1.6;">
+                <li><strong>Total Stored Attachments:</strong> ${diag.totalAttachments}</li>
+                <li><strong>Active / Referenced:</strong> ${diag.referencedCount}</li>
+                <li><strong>Orphaned (Unreferenced):</strong> ${diag.orphanedCount}</li>
+                <li><strong>Missing References:</strong> ${diag.missingCount}</li>
+              </ul>
+              <small style="display:block; margin-top:4px;">(Read-only diagnostics. Stored attachments are never automatically deleted.)</small>
+            `;
+          }
+        } catch (err) {
+          resEl.innerHTML = `<p style="color:#ef4444; margin:4px 0;">Failed to run diagnostics: ${esc(err.message)}</p>`;
+        }
+      }
+      return;
+    }
+
+    if (event.target.id === "toggle-cardio-insight") {
+      const panel = document.querySelector("#cardio-insight-panel");
+      if (panel) panel.classList.toggle("hidden");
+      return;
+    }
+
+    if (event.target.id === "remove-photo") {
+      pendingPhotoData = "REMOVE";
+      document.querySelector("#photo-preview-wrap")?.classList.add("hidden");
+      const preview = document.querySelector("#photo-preview");
+      if (preview) preview.src = "";
+      document.querySelector("#photo-picker-label").textContent = "Attach meal photo (stays on device)";
+      return;
+    }
+
+    if (event.target.closest("[data-reset]") && confirm("This permanently removes all local LEAN MODE data. Existing meal photos in IndexedDB will NOT be deleted. Continue?")) {
+      const st = getStorageStatus();
+      if (!st.isCorrupted && !st.isUnsupportedFuture) {
+        createRecoverySnapshot(data, "pre-reset");
+      }
+      const res = commitDataUpdate(blankData(), { force: true, actionLabel: "reset local data" });
+      if (res.success) {
+        clearQuarantinedData();
+        activeView = "today";
+        layout();
+      }
+      return;
+    }
+
+    // Backup Merge vs Replace handlers
+    const fileInput = document.querySelector("#import-file");
+    if (fileInput && fileInput.files && fileInput.files[0]) {
+      if (event.target.id === "btn-merge-import") {
+        const st = getStorageStatus();
+        if (st.isCorrupted || st.isUnsupportedFuture) {
+          alert("Cannot merge while storage is in recovery mode or uses a newer schema. Export Raw Data, Restore a Snapshot, or use Replace All Data instead.");
           return;
         }
-        data.workouts = [...(data.workouts || []), ...result.workouts];
-        if (result.customExercises && result.customExercises.length > 0) {
-          data.customExercises = [...(data.customExercises || []), ...result.customExercises];
+        const reader = new FileReader();
+        reader.onerror = () => alert("Failed to read backup file.");
+        reader.onload = async () => {
+          try {
+            const parsed = JSON.parse(reader.result);
+            const validation = validateBackup(parsed);
+            if (!validation.valid) {
+              alert("Backup validation failed: " + validation.error);
+              return;
+            }
+
+            // 1. Pre-merge snapshot of persisted valid state (non-destructive if quota fails)
+            createRecoverySnapshot(data, "pre-merge");
+
+            // 2. Transactional attachment batch import with conflict preflight
+            if (parsed.attachments && typeof parsed.attachments === "object") {
+              const attachRes = await importAttachments(parsed.attachments);
+              if (!attachRes.success) {
+                alert("Attachment import aborted: " + attachRes.error);
+                return;
+              }
+            }
+
+            // 3. Atomic structured data merge & persistence
+            const res = commitDataUpdate((draft) => mergeData(draft, parsed), { actionLabel: "merge imported backup" });
+            if (res.success) {
+              alert("Backup merged successfully without duplicates.");
+              activeView = "today";
+              layout();
+            }
+          } catch (e) {
+            alert("Invalid backup file: " + e.message);
+          }
+        };
+        reader.readAsText(fileInput.files[0]);
+        return;
+      }
+
+      if (event.target.id === "btn-replace-import") {
+        const reader = new FileReader();
+        reader.onerror = () => alert("Failed to read backup file.");
+        reader.onload = async () => {
+          try {
+            const parsed = JSON.parse(reader.result);
+            const validation = validateBackup(parsed);
+            if (!validation.valid) {
+              alert("Backup validation failed: " + validation.error);
+              return;
+            }
+            if (!confirm("Warning: This will REPLACE all current records with the validated backup file. Existing data will be overwritten (IndexedDB meal photos are preserved). Proceed?")) return;
+
+            // 1. Pre-replace snapshot when current storage is valid
+            const st = getStorageStatus();
+            if (!st.isCorrupted && !st.isUnsupportedFuture) {
+              createRecoverySnapshot(data, "pre-replace");
+            }
+
+            // 2. Transactional attachment batch import with conflict preflight
+            if (parsed.attachments && typeof parsed.attachments === "object") {
+              const attachRes = await importAttachments(parsed.attachments);
+              if (!attachRes.success) {
+                alert("Attachment import aborted: " + attachRes.error);
+                return;
+              }
+            }
+
+            // 3. Atomic structured data replacement (explicit user recovery allowed via force:true)
+            const replacedCandidate = mergeData(blankData(), parsed);
+            const res = commitDataUpdate(replacedCandidate, { force: true, actionLabel: "replace data with backup" });
+            if (res.success) {
+              clearQuarantinedData();
+              alert("Backup restored successfully.");
+              activeView = "today";
+              layout();
+            }
+          } catch (e) {
+            alert("Invalid backup file: " + e.message);
+          }
+        };
+        reader.readAsText(fileInput.files[0]);
+        return;
+      }
+    }
+
+    // Multi-app CSV Import (Hevy, Strong, FitNotes)
+    const csvFileInput = document.querySelector("#import-csv-file");
+    if (event.target.id === "btn-import-csv") {
+      if (!csvFileInput || !csvFileInput.files || !csvFileInput.files[0]) {
+        alert("Please choose a CSV file first.");
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => alert("Failed to read CSV file.");
+      reader.onload = () => {
+        try {
+          const result = importWorkoutCSV(reader.result, data.customExercises);
+          if (result.workouts.length === 0) {
+            alert("No valid workout sessions could be found or imported from this CSV.");
+            return;
+          }
+          const st = getStorageStatus();
+          if (!st.isCorrupted && !st.isUnsupportedFuture) {
+            createRecoverySnapshot(data, "pre-csv-import");
+          }
+          const res = commitDataUpdate((draft) => {
+            draft.workouts = [...(draft.workouts || []), ...result.workouts];
+            if (result.customExercises && result.customExercises.length > 0) {
+              draft.customExercises = [...(draft.customExercises || []), ...result.customExercises];
+            }
+            return draft;
+          }, { actionLabel: "import CSV workouts" });
+          if (res.success) {
+            alert(`Successfully imported ${result.workouts.length} workout sessions and ${result.customExercises.length} custom exercises!`);
+            activeView = "workouts";
+            layout();
+          }
+        } catch (err) {
+          alert("Failed to import CSV: " + err.message);
         }
-        persist();
-        alert(`Successfully imported ${result.workouts.length} workout sessions and ${result.customExercises.length} custom exercises!`);
-        activeView = "workouts";
-        layout();
-      } catch (err) {
-        alert("Failed to import CSV: " + err.message);
-      }
-    };
-    reader.readAsText(csvFileInput.files[0]);
-    return;
-  }
-});
-
-// Non-destructive targeted update for food estimation input without full DOM re-render
-document.addEventListener("input", (event) => {
-  if (event.target.id === "food-name") {
-    const val = event.target.value;
-    const est = estimateFood(val, data.customFoods);
-    const container = document.querySelector("#estimate-preview");
-    if (container) {
-      container.innerHTML = estimatePreviewHtml(est);
-    }
-  }
-
-  // Update numbers when food-amount (milk, dal, curries, etc.) changes without losing focus!
-  if (event.target.id === "food-amount") {
-    const name = document.querySelector("#food-name")?.value || "";
-    const est = estimateFood(name, data.customFoods);
-    if (est && est.quantityUnit) {
-      const amount = Number(event.target.value || est.baseAmount);
-      const values = calculateScaledNutrition(est, amount);
-      const valuesWrap = document.querySelector("#estimate-values");
-      if (valuesWrap) {
-        valuesWrap.innerHTML = `<strong>${number(values.calories)} <small>kcal</small></strong>
-          <p>P ${number(values.protein)}g · C ${number(values.carbs)}g · F ${number(values.fat)}g · Fi ${number(values.fibre)}g</p>`;
-      }
-      document.querySelectorAll(".amount-chip").forEach((btn) => {
-        const p = Number(btn.dataset.setAmount);
-        btn.classList.toggle("active", Math.abs(p - amount) < 0.001);
-      });
-    }
-    return;
-  }
-
-  // Live update set inputs in workout editor without losing DOM focus
-  const setFieldInput = event.target.closest("[data-set-field]");
-  if (setFieldInput && editingWorkoutSession) {
-    const field = setFieldInput.dataset.setField;
-    const exIdx = Number(setFieldInput.dataset.exIdx);
-    const setIdx = Number(setFieldInput.dataset.setIdx);
-    const setObj = editingWorkoutSession.exercises?.[exIdx]?.sets?.[setIdx];
-    if (setObj) {
-      if (field === "reps") setObj.reps = setFieldInput.value !== "" ? Number(setFieldInput.value) : "";
-      else if (field === "weight") setObj.weight = setFieldInput.value !== "" ? Number(setFieldInput.value) : "";
-      else if (field === "effort") setObj.effort = setFieldInput.value;
-    }
-    return;
-  }
-
-  // Live filter in exercise picker
-  if (event.target.id === "picker-search-input") {
-    pickerSearchQuery = event.target.value;
-    const modalElem = document.querySelector("#modal-exercise-picker");
-    if (modalElem) {
-      modalElem.outerHTML = exercisePickerModalHtml();
-      const inp = document.querySelector("#picker-search-input");
-      if (inp) {
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
-      }
-    }
-    return;
-  }
-});
-
-document.addEventListener("change", (event) => {
-  if (event.target.id === "active-date") {
-    activeDate = event.target.value;
-    layout();
-  }
-
-  // Mode tab switcher in food form
-  if (event.target.name === "entryMode") {
-    const isManual = event.target.value === "manual";
-    const manualSec = document.querySelector("#manual-section");
-    const estimateSec = document.querySelector("#estimate-container");
-    if (manualSec) {
-      if (isManual) manualSec.classList.remove("hidden");
-      else manualSec.classList.add("hidden");
-    }
-    if (estimateSec) {
-      if (isManual) estimateSec.classList.add("hidden");
-      else estimateSec.classList.remove("hidden");
-    }
-  }
-
-  // Handle local food photo selection and client-side compression/preview
-  if (event.target.id === "food-photo-input" && event.target.files[0]) {
-    const file = event.target.files[0];
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      // Resize client-side via canvas to keep size under 300KB
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement("canvas");
-        const maxDim = 800;
-        let w = img.width;
-        let h = img.height;
-        if (w > h && w > maxDim) {
-          h = Math.round((h * maxDim) / w);
-          w = maxDim;
-        } else if (h > maxDim) {
-          w = Math.round((w * maxDim) / h);
-          h = maxDim;
-        }
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, w, h);
-        const compressed = canvas.toDataURL("image/jpeg", 0.75);
-        pendingPhotoData = compressed;
-
-        const preview = document.querySelector("#photo-preview");
-        if (preview) preview.src = compressed;
-        document.querySelector("#photo-preview-wrap")?.classList.remove("hidden");
-        document.querySelector("#photo-picker-label").textContent = `${file.name} attached`;
       };
-      img.src = e.target.result;
-    };
-    reader.readAsDataURL(file);
-  }
+      reader.readAsText(csvFileInput.files[0]);
+      return;
+    }
+  });
 
-  if (event.target.id === "import-file" && event.target.files[0]) {
-    document.querySelector("#import-file-name").textContent = event.target.files[0].name;
-  }
-
-  if (event.target.id === "import-csv-file" && event.target.files[0]) {
-    const fnEl = document.querySelector("#import-csv-file-name");
-    if (fnEl) fnEl.textContent = event.target.files[0].name;
-  }
-
-  if (event.target.id === "select-1rm-ex") {
-    selected1RMExercise = event.target.value;
-    layout();
-  }
-});
-
-// Form Submissions
-document.addEventListener("submit", async (event) => {
-  if (event.target.id === "food-form") {
-    event.preventDefault();
-    const form = new FormData(event.target);
-    const name = form.get("name")?.trim();
-    const mode = form.get("entryMode");
-    const existing = data.entries.find((x) => x.id === editId);
-
-    let entryCalories = 0;
-    let entryProtein = 0;
-    let entryCarbs = 0;
-    let entryFat = 0;
-    let entryFibre = 0;
-    let source = "estimate";
-    let matchedItems = [];
-    let amountMl = undefined;
-
-    const manualCals = form.get("calories");
-    if (mode === "manual") {
-      if (manualCals === null || manualCals === "") {
-        alert("Please enter calories for manual entry.");
-        return;
+  // Non-destructive targeted update for food estimation input without full DOM re-render
+  document.addEventListener("input", (event) => {
+    if (event.target.id === "food-name") {
+      const val = event.target.value;
+      const est = estimateFood(val, data.customFoods);
+      const container = document.querySelector("#estimate-preview");
+      if (container) {
+        container.innerHTML = estimatePreviewHtml(est);
       }
-      entryCalories = Math.max(0, Number(manualCals) || 0);
-      entryProtein = Math.max(0, Number(form.get("protein")) || 0);
-      entryCarbs = Math.max(0, Number(form.get("carbs")) || 0);
-      entryFat = Math.max(0, Number(form.get("fat")) || 0);
-      entryFibre = Math.max(0, Number(form.get("fibre")) || 0);
-      source = "manual";
+    }
 
-      // If user chose to save as reusable custom food
-      if (form.get("saveCustomFood")) {
-        const cfExists = data.customFoods.some((cf) => cf.name.toLowerCase() === name.toLowerCase());
-        if (!cfExists) {
-          data.customFoods.push({
-            name,
-            calories: entryCalories,
-            protein: entryProtein,
-            carbs: entryCarbs,
-            fat: entryFat,
-            fibre: entryFibre
-          });
+    // Update numbers when food-amount (milk, dal, curries, etc.) changes without losing focus!
+    if (event.target.id === "food-amount") {
+      const name = document.querySelector("#food-name")?.value || "";
+      const est = estimateFood(name, data.customFoods);
+      if (est && est.quantityUnit) {
+        const amount = Number(event.target.value || est.baseAmount);
+        const values = calculateScaledNutrition(est, amount);
+        const valuesWrap = document.querySelector("#estimate-values");
+        if (valuesWrap) {
+          valuesWrap.innerHTML = `<strong>${number(values.calories)} <small>kcal</small></strong>
+          <p>P ${number(values.protein)}g · C ${number(values.carbs)}g · F ${number(values.fat)}g · Fi ${number(values.fibre)}g</p>`;
         }
-        source = "custom";
+        document.querySelectorAll(".amount-chip").forEach((btn) => {
+          const p = Number(btn.dataset.setAmount);
+          btn.classList.toggle("active", Math.abs(p - amount) < 0.001);
+        });
       }
-    } else {
-      const estimate = estimateFood(name, data.customFoods);
-      if (!estimate) {
-        alert("Could not estimate this food name. Please switch to 'Manual / Custom' to enter nutrition values.");
-        return;
+      return;
+    }
+
+    // Live update set inputs in workout editor without losing DOM focus
+    const setFieldInput = event.target.closest("[data-set-field]");
+    if (setFieldInput && editingWorkoutSession) {
+      const field = setFieldInput.dataset.setField;
+      const exIdx = Number(setFieldInput.dataset.exIdx);
+      const setIdx = Number(setFieldInput.dataset.setIdx);
+      const setObj = editingWorkoutSession.exercises?.[exIdx]?.sets?.[setIdx];
+      if (setObj) {
+        if (field === "reps") setObj.reps = setFieldInput.value !== "" ? Number(setFieldInput.value) : "";
+        else if (field === "weight") setObj.weight = setFieldInput.value !== "" ? Number(setFieldInput.value) : "";
+        else if (field === "effort") setObj.effort = setFieldInput.value;
       }
+      return;
+    }
+
+    // Live filter in exercise picker
+    if (event.target.id === "picker-search-input") {
+      pickerSearchQuery = event.target.value;
+      const modalElem = document.querySelector("#modal-exercise-picker");
+      if (modalElem) {
+        modalElem.outerHTML = exercisePickerModalHtml();
+        const inp = document.querySelector("#picker-search-input");
+        if (inp) {
+          inp.focus();
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+      }
+      return;
+    }
+  });
+
+  document.addEventListener("change", (event) => {
+    if (event.target.id === "active-date") {
+      const nextDate = event.target.value;
+      if (canUpdateWorkoutInPlace()) {
+        updateWorkoutDate(nextDate);
+      } else {
+        activeDate = nextDate;
+        layout();
+      }
+    }
+
+    // Mode tab switcher in food form
+    if (event.target.name === "entryMode") {
+      const isManual = event.target.value === "manual";
+      const manualSec = document.querySelector("#manual-section");
+      const estimateSec = document.querySelector("#estimate-container");
+      if (manualSec) {
+        if (isManual) manualSec.classList.remove("hidden");
+        else manualSec.classList.add("hidden");
+      }
+      if (estimateSec) {
+        if (isManual) estimateSec.classList.add("hidden");
+        else estimateSec.classList.remove("hidden");
+      }
+    }
+
+    // Handle local food photo selection and client-side compression/preview
+    if (event.target.id === "food-photo-input" && event.target.files[0]) {
+      const file = event.target.files[0];
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        // Resize client-side via canvas to keep size under 300KB
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement("canvas");
+          const maxDim = 800;
+          let w = img.width;
+          let h = img.height;
+          if (w > h && w > maxDim) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else if (h > maxDim) {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, w, h);
+          const compressed = canvas.toDataURL("image/jpeg", 0.75);
+          pendingPhotoData = compressed;
+
+          const preview = document.querySelector("#photo-preview");
+          if (preview) preview.src = compressed;
+          document.querySelector("#photo-preview-wrap")?.classList.remove("hidden");
+          document.querySelector("#photo-picker-label").textContent = `${file.name} attached`;
+        };
+        img.src = e.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    if (event.target.id === "import-file" && event.target.files[0]) {
+      document.querySelector("#import-file-name").textContent = event.target.files[0].name;
+    }
+
+    if (event.target.id === "import-csv-file" && event.target.files[0]) {
+      const fnEl = document.querySelector("#import-csv-file-name");
+      if (fnEl) fnEl.textContent = event.target.files[0].name;
+    }
+
+    if (event.target.id === "select-1rm-ex") {
+      selected1RMExercise = event.target.value;
+      layout();
+    }
+  });
+
+  let isSubmitting = false;
+
+  // Form Submissions
+  document.addEventListener("submit", async (event) => {
+    const formId = event.target.id;
+    const handledForms = [
+      "food-form",
+      "profile-form",
+      "workout-editor-form",
+      "custom-exercise-form",
+      "modal-form",
+      "recovery-config-form"
+    ];
+    if (!handledForms.includes(formId)) return;
+
+    if (isSubmitting) {
+      event.preventDefault();
+      return;
+    }
+    isSubmitting = true;
+    const submitBtn = event.target.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+    if (event.target.id === "food-form") {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const name = form.get("name")?.trim();
+      const mode = form.get("entryMode");
+      const existing = data.entries.find((x) => x.id === editId);
+
+      let entryCalories = 0;
+      let entryProtein = 0;
+      let entryCarbs = 0;
+      let entryFat = 0;
+      let entryFibre = 0;
+      let source = "estimate";
+      let matchedItems = [];
+      let amountMl = undefined;
       let portionAmount = undefined;
       let portionUnit = undefined;
-      let scaled = estimate;
 
-      if (estimate.quantityUnit) {
-        const rawAmt = Number(document.querySelector("#food-amount")?.value || estimate.baseAmount);
-        portionAmount = Number.isFinite(rawAmt) && rawAmt > 0 ? rawAmt : estimate.baseAmount;
-        portionUnit = estimate.quantityUnit;
-        scaled = calculateScaledNutrition(estimate, portionAmount);
-        if (estimate.quantityUnit === "ml") {
-          amountMl = portionAmount;
+      const manualCals = form.get("calories");
+      let pendingCustomFood = null;
+      if (mode === "manual") {
+        if (manualCals === null || manualCals === "") {
+          alert("Please enter calories for manual entry.");
+          return;
+        }
+        entryCalories = Math.max(0, Number(manualCals) || 0);
+        entryProtein = Math.max(0, Number(form.get("protein")) || 0);
+        entryCarbs = Math.max(0, Number(form.get("carbs")) || 0);
+        entryFat = Math.max(0, Number(form.get("fat")) || 0);
+        entryFibre = Math.max(0, Number(form.get("fibre")) || 0);
+        source = "manual";
+
+        // Stage custom food creation for atomic persistence inside commitDataUpdate
+        if (form.get("saveCustomFood")) {
+          const cfExists = (data.customFoods || []).some((cf) => cf.name.toLowerCase() === name.toLowerCase());
+          if (!cfExists) {
+            pendingCustomFood = {
+              name,
+              calories: entryCalories,
+              protein: entryProtein,
+              carbs: entryCarbs,
+              fat: entryFat,
+              fibre: entryFibre
+            };
+          }
+          source = "custom";
+        }
+      } else {
+        const estimate = estimateFood(name, data.customFoods);
+        if (!estimate) {
+          alert("Could not estimate this food name. Please switch to 'Manual / Custom' to enter nutrition values.");
+          return;
+        }
+        portionAmount = undefined;
+        portionUnit = undefined;
+        let scaled = estimate;
+
+        if (estimate.quantityUnit) {
+          const rawAmt = Number(document.querySelector("#food-amount")?.value || estimate.baseAmount);
+          portionAmount = Number.isFinite(rawAmt) && rawAmt > 0 ? rawAmt : estimate.baseAmount;
+          portionUnit = estimate.quantityUnit;
+          scaled = calculateScaledNutrition(estimate, portionAmount);
+          if (estimate.quantityUnit === "ml") {
+            amountMl = portionAmount;
+          }
+        }
+
+        entryCalories = Math.round(scaled.calories);
+        entryProtein = Math.round(scaled.protein * 10) / 10;
+        entryCarbs = Math.round(scaled.carbs * 10) / 10;
+        entryFat = Math.round(scaled.fat * 10) / 10;
+        entryFibre = Math.round(scaled.fibre * 10) / 10;
+        matchedItems = estimate.matched;
+      }
+
+      // Check storage recovery lock BEFORE committing any IndexedDB attachment
+      const preSaveStatus = getStorageStatus();
+      if (preSaveStatus.isCorrupted || preSaveStatus.isUnsupportedFuture) {
+        alert("Storage is currently locked in recovery mode. Please resolve the recovery banner before saving entries.");
+        return;
+      }
+
+      // Photo ID management & Immutable Replacement
+      let photoId = existing?.photoId || undefined;
+      let oldPhotoIdToCleanup = null;
+
+      if (pendingPhotoData === "REMOVE") {
+        if (photoId) {
+          oldPhotoIdToCleanup = photoId;
+        }
+        photoId = undefined;
+      } else if (pendingPhotoData && pendingPhotoData.startsWith("data:")) {
+        // Immutable photo replacement / creation:
+        // Always generate a fresh uid for the new attachment. Never overwrite existing attachment under its old ID!
+        const newPhotoId = uid();
+        const saved = await saveAttachment(newPhotoId, pendingPhotoData, { entryName: name });
+        if (!saved) {
+          // If attachment saving fails:
+          // Do not create a phantom photoId.
+          // Keep the food form open with its entered values intact.
+          // Clearly inform the user that the photo could not be saved.
+          alert("Failed to save meal photo to local storage. Your food entry was not saved. Please retry or remove the photo.");
+          return;
+        }
+        if (existing?.photoId && existing.photoId !== newPhotoId) {
+          oldPhotoIdToCleanup = existing.photoId;
+        }
+        photoId = newPhotoId;
+      }
+
+      let formattedName = name;
+      if (portionUnit && portionAmount) {
+        const unitLabel = portionUnit === "ml" ? "ml" : portionUnit.replace("(s)", portionAmount === 1 ? "" : "s");
+        if (!name.toLowerCase().includes(unitLabel.toLowerCase())) {
+          formattedName = `${name} (${portionAmount} ${unitLabel})`;
         }
       }
 
-      entryCalories = Math.round(scaled.calories);
-      entryProtein = Math.round(scaled.protein * 10) / 10;
-      entryCarbs = Math.round(scaled.carbs * 10) / 10;
-      entryFat = Math.round(scaled.fat * 10) / 10;
-      entryFibre = Math.round(scaled.fibre * 10) / 10;
-      matchedItems = estimate.matched;
-    }
-
-    // Photo ID management
-    let photoId = existing?.photoId || undefined;
-    if (pendingPhotoData === "REMOVE") {
-      if (photoId) await deleteAttachment(photoId);
-      photoId = undefined;
-    } else if (pendingPhotoData && pendingPhotoData.startsWith("data:")) {
-      photoId = photoId || uid();
-      await saveAttachment(photoId, pendingPhotoData, { entryName: name });
-    }
-
-    let formattedName = name;
-    if (portionUnit && portionAmount) {
-      const unitLabel = portionUnit === "ml" ? "ml" : portionUnit.replace("(s)", portionAmount === 1 ? "" : "s");
-      if (!name.toLowerCase().includes(unitLabel.toLowerCase())) {
-        formattedName = `${name} (${portionAmount} ${unitLabel})`;
-      }
-    }
-
-    const entry = {
-      id: editId || uid(),
-      date: existing?.date || activeDate,
-      name: formattedName,
-      meal: "Food log",
-      calories: entryCalories,
-      protein: entryProtein,
-      carbs: entryCarbs,
-      fat: entryFat,
-      fibre: entryFibre,
-      source,
-      estimateItems: matchedItems,
-      amountMl,
-      amount: portionAmount,
-      quantityUnit: portionUnit,
-      photoId,
-      updatedAt: new Date().toISOString()
-    };
-
-    if (editId) {
-      data.entries = data.entries.map((x) => (x.id === editId ? entry : x));
-    } else {
-      data.entries.push(entry);
-    }
-
-    persist();
-    activeDate = entry.date;
-    activeView = "today";
-    editId = null;
-    pendingPhotoData = null;
-    layout();
-  }
-
-  if (event.target.id === "profile-form") {
-    event.preventDefault();
-    const form = new FormData(event.target);
-    data.profile = { ...data.profile, ...Object.fromEntries(form.entries()) };
-    persist();
-    activeView = "today";
-    layout();
-  }
-
-  if (event.target.id === "workout-editor-form") {
-    event.preventDefault();
-    const form = new FormData(event.target);
-    const workoutDate = form.get("date");
-
-    if (!workoutDate) {
-      alert("Workout date is required.");
-      return;
-    }
-    if (workoutDate > localDate()) {
-      alert("Workout date cannot be in the future.");
-      return;
-    }
-
-    const title = (form.get("title") || "").trim();
-    if (!title) {
-      alert("Session title is required.");
-      return;
-    }
-
-    const existingIdx = data.workouts.findIndex((w) => w.id === editingWorkoutSession.id);
-    const existing = existingIdx >= 0 ? data.workouts[existingIdx] : null;
-
-    // Preserve original createdAt on edits, or assign new ISO timestamp on creation
-    const createdAt = existing?.createdAt || editingWorkoutSession.createdAt || new Date().toISOString();
-    const isLegacy = existing ? (existing.isLegacy === true) : false;
-
-    // Recalculate loggingStatus using immutable createdAt and session date
-    const loggingStatus = evaluateLoggingStatus(workoutDate, createdAt, localDate());
-
-    // Clean up valid sets from exercises
-    const cleanExercises = (editingWorkoutSession.exercises || []).map((ex) => ({
-      id: ex.id || uid(),
-      exerciseId: ex.exerciseId || uid(),
-      name: ex.name,
-      category: ex.category || "General",
-      isCustom: Boolean(ex.isCustom),
-      muscleMapping: {
-        primary: Array.isArray(ex.muscleMapping?.primary) ? ex.muscleMapping.primary : [],
-        secondary: Array.isArray(ex.muscleMapping?.secondary) ? ex.muscleMapping.secondary : []
-      },
-      sets: (ex.sets || [])
-        .filter((s) => s.reps !== "" && s.reps !== null && s.reps !== undefined && Number.isFinite(Number(s.reps)) && Number(s.reps) > 0)
-        .map((s) => ({
-          id: s.id || uid(),
-          reps: Number(s.reps),
-          weight: s.weight !== "" && s.weight !== null && s.weight !== undefined && Number.isFinite(Number(s.weight)) ? Number(s.weight) : "",
-          effort: s.effort ? String(s.effort).trim() : ""
-        }))
-    }));
-
-    const workoutRecord = {
-      ...editingWorkoutSession,
-      id: editingWorkoutSession.id || uid(),
-      date: workoutDate,
-      time: form.get("time") || null,
-      title,
-      type: form.get("type") || "Gym",
-      minutes: form.get("minutes") !== "" && form.get("minutes") !== null ? Number(form.get("minutes")) : "",
-      distance: form.get("distance") !== "" && form.get("distance") !== null ? Number(form.get("distance")) : "",
-      note: (form.get("note") || "").trim(),
-      createdAt,
-      loggingStatus,
-      isLegacy,
-      exercises: cleanExercises
-    };
-
-    workoutRecord.detailStatus = getWorkoutDetailStatus(workoutRecord);
-    workoutRecord.hasDetailedMuscles = workoutRecord.detailStatus === "detailed";
-
-    if (existingIdx >= 0) {
-      data.workouts[existingIdx] = workoutRecord;
-    } else {
-      data.workouts.unshift(workoutRecord);
-    }
-
-    persist();
-    editingWorkoutSession = null;
-    activeView = "workouts";
-    layout();
-    return;
-  }
-
-  if (event.target.id === "custom-exercise-form") {
-    event.preventDefault();
-    const form = new FormData(event.target);
-    const ceId = event.target.dataset.ceId;
-    const name = (form.get("name") || "").trim();
-    if (!name) {
-      alert("Exercise name is required.");
-      return;
-    }
-    const category = form.get("category") || "Other";
-
-    const defaultPrimary = [];
-    const defaultSecondary = [];
-    for (const m of CANONICAL_CATALOG) {
-      const role = form.get(`muscle_${m.id}`);
-      if (role === "primary") defaultPrimary.push(m.id);
-      else if (role === "secondary") defaultSecondary.push(m.id);
-    }
-
-    if (defaultPrimary.length === 0) {
-      alert("Please select at least one primary muscle for this exercise.");
-      return;
-    }
-
-    if (!Array.isArray(data.customExercises)) {
-      data.customExercises = [];
-    }
-
-    if (ceId) {
-      const idx = data.customExercises.findIndex((c) => c.id === ceId);
-      if (idx >= 0) {
-        data.customExercises[idx] = {
-          ...data.customExercises[idx],
-          name,
-          category,
-          defaultPrimary,
-          defaultSecondary
-        };
-      }
-    } else {
-      data.customExercises.push({
-        id: `ce_${uid()}`,
-        name,
-        category,
-        defaultPrimary,
-        defaultSecondary,
-        isCustom: true
-      });
-    }
-
-    persist();
-    document.querySelector(".modal-backdrop")?.remove();
-    if (activeView === "workout_editor") {
-      openModal("exercise_picker");
-    } else {
-      openModal("custom_exercises_manager");
-    }
-    return;
-  }
-
-  if (event.target.id === "modal-form") {
-    event.preventDefault();
-    const form = new FormData(event.target);
-    const values = Object.fromEntries(form.entries());
-    const kind = event.target.dataset.kind;
-    const editingId = event.target.dataset.editId;
-
-    if (kind === "measurement") {
-      if (!values.weight && !values.waist && !values.upperAbdomen) return;
-      const record = {
-        id: editingId || uid(),
-        ...values
+      const entry = {
+        id: editId || uid(),
+        date: existing?.date || activeDate,
+        name: formattedName,
+        meal: "Food log",
+        calories: entryCalories,
+        protein: entryProtein,
+        carbs: entryCarbs,
+        fat: entryFat,
+        fibre: entryFibre,
+        source,
+        estimateItems: matchedItems,
+        amountMl,
+        amount: portionAmount,
+        quantityUnit: portionUnit,
+        photoId,
+        updatedAt: new Date().toISOString()
       };
-      if (editingId) {
-        data.measurements = data.measurements.map((x) => (x.id === editingId ? record : x));
+
+      const targetEditId = editId;
+      const saveRes = commitDataUpdate((draft) => {
+        draft.entries = targetEditId
+          ? (draft.entries || []).map((x) => (x.id === targetEditId ? entry : x))
+          : [...(draft.entries || []), entry];
+        if (pendingCustomFood) {
+          const existsInDraft = (draft.customFoods || []).some(
+            (cf) => cf.name.toLowerCase() === pendingCustomFood.name.toLowerCase()
+          );
+          if (!existsInDraft) {
+            draft.customFoods = [...(draft.customFoods || []), pendingCustomFood];
+          }
+        }
+        return draft;
+      }, { actionLabel: "save food entry" });
+
+      if (!saveRes.success) {
+        // Keep form open and do not delete oldPhotoIdToCleanup
+        return;
+      }
+
+      activeDate = entry.date;
+      activeView = "today";
+      editId = null;
+      pendingPhotoData = null;
+      layout();
+
+      // Safe post-persistence attachment cleanup:
+      // Only delete the old attachment if no remaining entry in data.entries references it!
+      if (oldPhotoIdToCleanup) {
+        const remainingRefs = countAttachmentReferences(oldPhotoIdToCleanup, data.entries);
+        if (remainingRefs === 0) {
+          try {
+            await deleteAttachment(oldPhotoIdToCleanup);
+          } catch (err) {
+            console.warn("Failed to clean up replaced attachment:", err);
+          }
+        }
+      }
+    }
+
+    if (event.target.id === "profile-form") {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const profileUpdates = Object.fromEntries(form.entries());
+      const res = commitDataUpdate((draft) => {
+        draft.profile = { ...draft.profile, ...profileUpdates };
+        return draft;
+      }, { actionLabel: "save profile" });
+      if (res.success) {
+        activeView = "today";
+        layout();
+      }
+    }
+
+    if (event.target.id === "workout-editor-form") {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const workoutDate = form.get("date");
+
+      if (!workoutDate) {
+        alert("Workout date is required.");
+        return;
+      }
+      if (workoutDate > localDate()) {
+        alert("Workout date cannot be in the future.");
+        return;
+      }
+
+      const title = (form.get("title") || "").trim();
+      if (!title) {
+        alert("Session title is required.");
+        return;
+      }
+
+      const existingIdx = data.workouts.findIndex((w) => w.id === editingWorkoutSession.id);
+      const existing = existingIdx >= 0 ? data.workouts[existingIdx] : null;
+
+      // Calculate baseline sets on workoutDate before mutation
+      const beforeSets = calculateUnfilteredMuscleSets(data.workouts, workoutDate);
+
+      // Preserve original createdAt on edits, or assign new ISO timestamp on creation
+      const createdAt = existing?.createdAt || editingWorkoutSession.createdAt || new Date().toISOString();
+      const isLegacy = existing ? (existing.isLegacy === true) : false;
+
+      // Recalculate loggingStatus using immutable createdAt and session date
+      const loggingStatus = evaluateLoggingStatus(workoutDate, createdAt, localDate());
+
+      // Clean up valid sets from exercises
+      const cleanExercises = (editingWorkoutSession.exercises || []).map((ex) => ({
+        id: ex.id || uid(),
+        exerciseId: ex.exerciseId || uid(),
+        name: ex.name,
+        category: ex.category || "General",
+        isCustom: Boolean(ex.isCustom),
+        muscleMapping: {
+          primary: Array.isArray(ex.muscleMapping?.primary) ? ex.muscleMapping.primary : [],
+          secondary: Array.isArray(ex.muscleMapping?.secondary) ? ex.muscleMapping.secondary : []
+        },
+        sets: (ex.sets || [])
+          .filter((s) => s.reps !== "" && s.reps !== null && s.reps !== undefined && Number.isFinite(Number(s.reps)) && Number(s.reps) > 0)
+          .map((s) => ({
+            id: s.id || uid(),
+            reps: Number(s.reps),
+            weight: s.weight !== "" && s.weight !== null && s.weight !== undefined && Number.isFinite(Number(s.weight)) ? Number(s.weight) : "",
+            effort: s.effort ? String(s.effort).trim() : ""
+          }))
+      }));
+
+      const workoutRecord = {
+        ...editingWorkoutSession,
+        id: editingWorkoutSession.id || uid(),
+        date: workoutDate,
+        time: form.get("time") || null,
+        title,
+        type: form.get("type") || "Gym",
+        minutes: form.get("minutes") !== "" && form.get("minutes") !== null ? Number(form.get("minutes")) : "",
+        distance: form.get("distance") !== "" && form.get("distance") !== null ? Number(form.get("distance")) : "",
+        note: (form.get("note") || "").trim(),
+        createdAt,
+        loggingStatus,
+        isLegacy,
+        exercises: cleanExercises
+      };
+
+      workoutRecord.detailStatus = getWorkoutDetailStatus(workoutRecord);
+      workoutRecord.hasDetailedMuscles = workoutRecord.detailStatus === "detailed";
+
+      const saveRes = commitDataUpdate((draft) => {
+        const list = Array.isArray(draft.workouts) ? [...draft.workouts] : [];
+        const idx = list.findIndex((w) => w.id === workoutRecord.id);
+        if (idx >= 0) {
+          list[idx] = workoutRecord;
+        } else {
+          list.unshift(workoutRecord);
+        }
+        draft.workouts = list;
+        return draft;
+      }, { actionLabel: "save workout session" });
+
+      if (!saveRes.success) {
+        pendingActivationEvent = null;
+        return;
+      }
+
+      // Calculate updated sets on workoutDate after persistence succeeded
+      const afterSets = calculateUnfilteredMuscleSets(data.workouts, workoutDate);
+      const newlyActivated = evaluateWorkoutSaveActivation(beforeSets, afterSets, CANONICAL_MUSCLES);
+
+      if (newlyActivated.length > 0) {
+        pendingActivationEvent = {
+          id: uid(),
+          date: workoutDate,
+          muscleIds: newlyActivated,
+          consumed: false
+        };
       } else {
-        data.measurements.push(record);
+        pendingActivationEvent = null;
       }
+
+      editingWorkoutSession = null;
+      activeView = "workouts";
+      activeDate = workoutDate;
+      layout();
+      return;
     }
 
-    persist();
-    document.querySelector(".modal-backdrop")?.remove();
-    layout();
-    return;
-  }
+    if (event.target.id === "custom-exercise-form") {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const ceId = event.target.dataset.ceId;
+      const name = (form.get("name") || "").trim();
+      if (!name) {
+        alert("Exercise name is required.");
+        return;
+      }
+      const category = form.get("category") || "Other";
 
-  if (event.target.id === "recovery-config-form") {
-    event.preventDefault();
-    const form = new FormData(event.target);
-    const newHours = {};
-    for (const m of CANONICAL_CATALOG) {
-      const val = Number(form.get(`dur_${m.id}`));
-      if (Number.isFinite(val) && val >= 1 && val <= 336) {
-        newHours[m.id] = Math.round(val);
+      const defaultPrimary = [];
+      const defaultSecondary = [];
+      for (const m of CANONICAL_CATALOG) {
+        const role = form.get(`muscle_${m.id}`);
+        if (role === "primary") defaultPrimary.push(m.id);
+        else if (role === "secondary") defaultSecondary.push(m.id);
+      }
+
+      if (defaultPrimary.length === 0) {
+        alert("Please select at least one primary muscle for this exercise.");
+        return;
+      }
+
+      if (!ceId) {
+        const nameLower = name.toLowerCase();
+        const existingCe = (data.customExercises || []).find((c) => (c.name || "").trim().toLowerCase() === nameLower);
+        if (existingCe) {
+          alert(`A custom exercise named "${name}" already exists.`);
+          return;
+        }
+      }
+
+      const saveRes = commitDataUpdate((draft) => {
+        if (!Array.isArray(draft.customExercises)) {
+          draft.customExercises = [];
+        }
+        if (ceId) {
+          const idx = draft.customExercises.findIndex((c) => c.id === ceId);
+          if (idx >= 0) {
+            draft.customExercises[idx] = {
+              ...draft.customExercises[idx],
+              name,
+              category,
+              defaultPrimary,
+              defaultSecondary
+            };
+          }
+        } else {
+          draft.customExercises.push({
+            id: `ce_${uid()}`,
+            name,
+            category,
+            defaultPrimary,
+            defaultSecondary,
+            isCustom: true
+          });
+        }
+        return draft;
+      }, { actionLabel: "save custom exercise" });
+
+      if (!saveRes.success) return;
+
+      closeModal();
+      if (activeView === "workout_editor") {
+        openModal("exercise_picker");
+      } else {
+        openModal("custom_exercises_manager");
+      }
+      return;
+    }
+
+    if (event.target.id === "modal-form") {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const values = Object.fromEntries(form.entries());
+      const kind = event.target.dataset.kind;
+      const editingId = event.target.dataset.editId;
+
+      if (kind === "measurement") {
+        if (!values.weight && !values.waist && !values.upperAbdomen) return;
+        const record = normalizeMeasurement({
+          id: editingId || uid(),
+          ...values
+        });
+        const saveRes = commitDataUpdate((draft) => {
+          draft.measurements = editingId
+            ? (draft.measurements || []).map((x) => (x.id === editingId ? record : x))
+            : [...(draft.measurements || []), record];
+          return draft;
+        }, { actionLabel: "save measurement" });
+        if (!saveRes.success) return;
+      } else {
+        const saveRes = commitDataUpdate(data, { actionLabel: "save record" });
+        if (!saveRes.success) return;
+      }
+
+      closeModal();
+      layout();
+      return;
+    }
+
+    if (event.target.id === "recovery-config-form") {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const newHours = {};
+      for (const m of CANONICAL_CATALOG) {
+        const val = Number(form.get(`dur_${m.id}`));
+        if (Number.isFinite(val) && val >= 1 && val <= 336) {
+          newHours[m.id] = Math.round(val);
+        }
+      }
+      const validatedHours = validateRecoveryHours(newHours);
+      const saveRes = commitDataUpdate((draft) => {
+        draft.recoveryHours = validatedHours;
+        return draft;
+      }, { actionLabel: "save recovery settings" });
+      if (!saveRes.success) return;
+      closeModal();
+      layout();
+      return;
+    }
+    } finally {
+      isSubmitting = false;
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  // Escape key dismissal for open modal dialogs
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" || event.key === "Esc") {
+      const backdrop = document.querySelector(".modal-backdrop");
+      if (backdrop) {
+        event.preventDefault();
+        closeModal();
       }
     }
-    data.recoveryHours = validateRecoveryHours(newHours);
-    persist();
-    document.querySelector(".modal-backdrop")?.remove();
-    layout();
-    return;
-  }
-});
+  });
+}
 
 // PWA Service Worker Registration
 if ("serviceWorker" in navigator) {
