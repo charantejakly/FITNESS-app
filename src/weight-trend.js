@@ -181,3 +181,101 @@ export function forecastWeightGoal(measurements = [], targetWeightKg = null) {
   };
 }
 
+function escSvg(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+/**
+ * Renders an accessible SVG trend chart for recorded chronological weight (kg)
+ * and waist (cm) measurements without interpolating or inventing missing points.
+ */
+export function renderWeightWaistChartSvg(measurements = [], { rangeDays = 30, endDate = null } = {}) {
+  const valid = (Array.isArray(measurements) ? measurements : [])
+    .filter((m) => m && typeof m.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(m.date))
+    .map((m) => {
+      const w = Number(m.weight);
+      const waistRaw = m.waist !== undefined && m.waist !== null && m.waist !== "" ? m.waist : m.lowerWaist;
+      const waist = waistRaw !== undefined && waistRaw !== null && waistRaw !== "" ? Number(waistRaw) : null;
+      return {
+        date: m.date,
+        weight: Number.isFinite(w) && w > 0 ? w : null,
+        waist: waist !== null && Number.isFinite(waist) && waist >= 0 ? waist : null
+      };
+    })
+    .filter((m) => m.weight !== null || m.waist !== null)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  let points = valid;
+  if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate) && Number.isFinite(rangeDays) && rangeDays > 0) {
+    const endMs = Date.parse(`${endDate}T12:00:00Z`);
+    const startMs = endMs - (rangeDays - 1) * 86400000;
+    const inRange = valid.filter((m) => {
+      const ms = Date.parse(`${m.date}T12:00:00Z`);
+      return ms >= startMs && ms <= endMs;
+    });
+    if (inRange.length > 0) points = inRange;
+  }
+
+  if (points.length === 0) {
+    return `<p class="empty-state" style="margin:10px 0 0;">No body measurements logged yet. Record a check-in below to view your trend chart.</p>`;
+  }
+
+  const width = 320;
+  const height = 120;
+  const padX = 24;
+  const padY = 16;
+  const plotW = width - padX * 2;
+  const plotH = height - padY * 2;
+
+  const weightPts = points.filter((p) => p.weight !== null);
+  const waistPts = points.filter((p) => p.waist !== null);
+
+  const mapSeries = (series, key) => {
+    if (series.length === 0) return { coords: [], polyline: "" };
+    const vals = series.map((s) => s[key]);
+    const minV = Math.min(...vals);
+    const maxV = Math.max(...vals);
+    const span = maxV - minV || 1;
+    const coords = series.map((s) => {
+      const idx = points.indexOf(s);
+      const x = points.length === 1 ? width / 2 : padX + (idx / (points.length - 1)) * plotW;
+      const y = series.length === 1 ? height / 2 : padY + plotH - ((s[key] - minV) / span) * plotH;
+      return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, val: s[key], date: s.date };
+    });
+    const polyline = coords.map((c) => `${c.x},${c.y}`).join(" ");
+    return { coords, polyline };
+  };
+
+  const wSeries = mapSeries(weightPts, "weight");
+  const waistSeries = mapSeries(waistPts, "waist");
+  const firstDate = escSvg(points[0].date);
+  const lastDate = escSvg(points[points.length - 1].date);
+
+  return `
+    <div style="margin-top:12px; padding:12px; background:var(--card); border:1px solid var(--line); border-radius:12px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+        <p class="eyebrow" style="margin:0;">WEIGHT &amp; WAIST TREND (${points.length} CHECK-IN${points.length === 1 ? "" : "S"})</p>
+        <div style="display:flex; gap:10px; font-size:11px; color:var(--muted);">
+          ${weightPts.length ? `<span><span style="color:#10b981;">●</span> Weight (${escSvg(weightPts[weightPts.length - 1].weight)} kg)</span>` : ""}
+          ${waistPts.length ? `<span><span style="color:#f97316;">●</span> Waist (${escSvg(waistPts[waistPts.length - 1].waist)} cm)</span>` : ""}
+        </div>
+      </div>
+      <svg viewBox="0 0 ${width} ${height}" width="100%" height="120" role="img" aria-labelledby="ww-chart-title ww-chart-desc" style="display:block; overflow:visible;">
+        <title id="ww-chart-title">Weight and Waist Measurement Trend</title>
+        <desc id="ww-chart-desc">Chronological recorded measurements from ${firstDate} to ${lastDate} across ${points.length} check-in(s).</desc>
+        <line x1="${padX}" y1="${height - padY}" x2="${width - padX}" y2="${height - padY}" stroke="var(--line)" stroke-width="1" />
+        ${wSeries.coords.length >= 2 ? `<polyline fill="none" stroke="#10b981" stroke-width="2" points="${wSeries.polyline}" />` : ""}
+        ${waistSeries.coords.length >= 2 ? `<polyline fill="none" stroke="#f97316" stroke-width="2" stroke-dasharray="4 2" points="${waistSeries.polyline}" />` : ""}
+        ${wSeries.coords.map((c) => `<circle cx="${c.x}" cy="${c.y}" r="3.5" fill="#10b981"><title>${escSvg(c.date)}: ${escSvg(c.val)} kg</title></circle>`).join("")}
+        ${waistSeries.coords.map((c) => `<circle cx="${c.x}" cy="${c.y}" r="3.5" fill="#f97316"><title>${escSvg(c.date)}: ${escSvg(c.val)} cm</title></circle>`).join("")}
+        <text x="${padX}" y="${height - 2}" font-size="9" fill="var(--muted)">${firstDate}</text>
+        ${points.length > 1 ? `<text x="${width - padX}" y="${height - 2}" font-size="9" fill="var(--muted)" text-anchor="end">${lastDate}</text>` : ""}
+      </svg>
+    </div>
+  `;
+}
+

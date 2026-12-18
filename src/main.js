@@ -9,12 +9,21 @@ import {
   calculateTdee,
   targetCalories,
   streak,
-  weeklySummary,
   calculateProgressAnalytics,
   validateBackup,
   mergeData,
   blankData,
-  DEFAULT_PROFILE,
+  normalizeWeightTarget,
+  normalizeTraineeLevel,
+  normalizeProgressionMode,
+  resolveProfileGoal,
+  recommendGoalFromProfile,
+  assessCalorieTargetRecommendation,
+  GOAL_LABELS,
+  createRepeatWorkoutDraft,
+  validateMeasurementInput,
+  NUTRITION_LIMITS,
+  isValidCalendarDate,
   normalizeMeasurement,
   getStorageStatus,
   getRawStoredData,
@@ -24,9 +33,17 @@ import {
   getRecoverySnapshot,
   getRecoverySnapshots,
   restoreRecoverySnapshot,
-  discardCorruptedDataAndReset
+  discardCorruptedDataAndReset,
+  requestPersistentStorage,
+  getStorageQuotaStatus
 } from "./store.js";
-import { estimateFood, calculateScaledNutrition } from "./food-estimator.js";
+import {
+  estimateFood,
+  calculateScaledNutrition,
+  validateAndNormalizeCustomFoodInput,
+  getRecentAndFrequentFoods,
+  buildQuickLogEntry
+} from "./food-estimator.js";
 import {
   saveAttachment,
   getAttachment,
@@ -34,44 +51,37 @@ import {
   getAllAttachments,
   importAttachments,
   countAttachmentReferences,
-  deleteAttachmentIfUnreferenced,
-  getAttachmentDiagnostics
+  getAttachmentDiagnostics,
+  cleanupOrphanedAttachments
 } from "./idb.js";
 import {
   CANONICAL_CATALOG,
   CANONICAL_MUSCLES,
   BUILT_IN_EXERCISES,
   isValidSet,
-  isValidExercise,
   getWorkoutDetailStatus,
-  evaluateLoggingStatus,
-  isPositiveNumber
+  evaluateLoggingStatus
 } from "./muscle-data.js";
 import {
   DEFAULT_HEATMAP_THRESHOLDS,
-  HEATMAP_PALETTE,
-  validateHeatmapThresholds,
   calculateDailyHeatmap
 } from "./heatmap.js";
 import { renderAnteriorSvg, renderPosteriorSvg, updateAnatomySvg } from "./anatomy-svg.js";
 import {
-  DEFAULT_RECOVERY_HOURS,
   validateRecoveryHours,
   findLatestPrimarySession,
-  calculateMuscleRecovery,
   calculateAllMuscleRecovery
 } from "./recovery.js";
-import { createAnatomy3DViewer, isWebGLAvailable, evaluateWorkoutSaveActivation } from "./anatomy-3d.js";
+import { createAnatomy3DViewer, isWebGLAvailable, evaluateWorkoutSaveActivation, clearSharedAnatomyCache } from "./anatomy-3d.js";
 import { requestWakeLock, releaseWakeLock } from "./wakelock.js";
-import { playRestCompleteChime, vibrate, beep } from "./sound.js";
-import { estimate1RM, bestSet1RM, e1rmSeries, best1RM, is1RMRecord } from "./onerm.js";
-import { parseEffort, isHardSet } from "./effort.js";
-import { importWorkoutCSV } from "./import-csv.js";
+import { playRestCompleteChime, vibrate } from "./sound.js";
+import { e1rmSeries, best1RM } from "./onerm.js";
+import { importWorkoutCSV, deduplicateImportedWorkouts } from "./import-csv.js";
 import { suggestNextPrescription } from "./progression.js";
 import { calculatePlates } from "./plates.js";
 import { generateWarmupSets } from "./warmup.js";
 import { evaluateVolumeStatus, calculateWeeklyMuscleVolume } from "./landmarks.js";
-import { computeWeightTrend, forecastWeightGoal, healthyWeightSpan } from "./weight-trend.js";
+import { computeWeightTrend, forecastWeightGoal, healthyWeightSpan, renderWeightWaistChartSvg } from "./weight-trend.js";
 import {
   calculateWaterTarget,
   updateWaterIntake,
@@ -94,8 +104,6 @@ let data = loadData();
 let activeDate = localDate();
 let activeView = "today";
 let editId = null;
-let editMeasurementId = null;
-let editWorkoutId = null;
 let pendingPhotoData = null; // temporary dataUrl or blob for current entry form
 let lastSaveError = null;
 let lastCalorieRingState = { date: null, view: null, percent: 0, value: 0 };
@@ -107,6 +115,8 @@ let activePickerCategory = "All";
 let pickerSearchQuery = "";
 let editingExerciseMusclesIndex = null;
 let editingCustomExerciseId = null;
+let customFoodSearchQuery = "";
+let editingCustomFoodId = null;
 let activePlateExerciseIndex = null;
 let plateCalcTargetWeight = 60;
 
@@ -151,6 +161,7 @@ let anatomyDisplayMode = initialParams?.get("anatomy") || "3d"; // "3d" (default
 let heatmapFilterMode = "all"; // "all" | "hard"
 let selected1RMExercise = "";
 let active3DViewer = null;
+let viewerMountGeneration = 0;
 let presentationMode3D = initialParams?.get("mode") || "full"; // "full" (Mode A default) | "half" (Mode B)
 let splitMode3D = initialParams?.get("split") || "world"; // "world" (True Sagittal) | "camera" (View-Aligned)
 let heatmapAnatomyView = "anterior"; // "anterior" | "posterior"
@@ -209,12 +220,26 @@ export function consumePendingActivationEvent() {
   }
 }
 
-if (initialParams?.get("view")) {
-  activeView = initialParams.get("view");
+const ALLOWED_INITIAL_VIEWS = new Set(["today", "food", "profile", "progress", "workouts", "workout_editor", "data"]);
+const requestedInitialView = initialParams?.get("view");
+if (requestedInitialView && ALLOWED_INITIAL_VIEWS.has(requestedInitialView)) {
+  activeView = requestedInitialView;
 }
-if (initialParams?.get("date")) {
-  activeDate = initialParams.get("date");
+const requestedInitialDate = initialParams?.get("date");
+if (requestedInitialDate && isValidCalendarDate(requestedInitialDate)) {
+  activeDate = requestedInitialDate;
 }
+
+// Storage persistence, quota monitoring, and SW update notification state
+let storagePersistenceState = { supported: false, persisted: false };
+let storageQuotaState = { supported: false, usage: 0, quota: 0, ratio: 0, percent: 0, isWarning: false };
+let dismissedQuotaWarning = false;
+let waitingServiceWorker = null;
+let dismissedSwUpdate = false;
+
+// Food log display pagination state (prevents rendering 1,000+ DOM nodes on a single day)
+const FOOD_LOG_PAGE_SIZE = 50;
+let todayFoodVisibleLimit = FOOD_LOG_PAGE_SIZE;
 
 // Progress & Analytics interactive state
 let progressMetric = "calories"; // "calories" | "protein" | "sets" | "minutes"
@@ -225,8 +250,10 @@ const app = typeof document !== "undefined" ? document.querySelector("#app") : n
 const number = (value) => Number(value || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const esc = (value = "") =>
   String(value).replace(/[&<>'"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c]));
-const dateLabel = (date) =>
-  new Intl.DateTimeFormat("en-IN", { weekday: "short", day: "numeric", month: "short" }).format(new Date(`${date}T12:00:00`));
+const dateLabel = (date) => {
+  if (!isValidCalendarDate(date)) return esc(String(date || ""));
+  return new Intl.DateTimeFormat("en-IN", { weekday: "short", day: "numeric", month: "short" }).format(new Date(`${date}T12:00:00`));
+};
 
 function cloneAppData(obj) {
   if (typeof structuredClone === "function") {
@@ -261,7 +288,7 @@ export function commitDataUpdate(nextOrMutator, { force = false, actionLabel = "
     data = prevData;
     lastSaveError = formatStorageErrorMessage(err, actionLabel);
     if (!suppressAlert && typeof alert === "function") {
-      alert(lastSaveError);
+      showToast(lastSaveError, "error");
     }
     updateStorageBannerInPlace();
     return { success: false, error: err, message: lastSaveError };
@@ -313,6 +340,30 @@ export function storageRecoveryBannerHtml() {
       <div style="display:flex; flex-wrap:wrap; gap:8px;">
         <button type="button" class="button primary small-button" data-export="json">Export JSON Backup</button>
         <button type="button" class="button ghost small-button" id="btn-dismiss-save-error">Dismiss</button>
+      </div>
+    </section>`);
+  }
+
+  if (storageQuotaState.isWarning && !dismissedQuotaWarning) {
+    const usedMb = (storageQuotaState.usage / (1024 * 1024)).toFixed(1);
+    const quotaMb = (storageQuotaState.quota / (1024 * 1024)).toFixed(1);
+    banners.push(`<section id="storage-quota-warning-banner" class="data-card" role="status" style="margin:12px 16px 0; border:2px solid #d97706; background:#fffbeb;">
+      <p class="eyebrow" style="color:#b45309;">STORAGE QUOTA WARNING (${esc(String(storageQuotaState.percent))}% USED)</p>
+      <p style="margin-bottom:8px; font-size:13px;">Device storage is at ${esc(usedMb)} MB of ${esc(quotaMb)} MB. Export a Full Backup with photos before space runs out.</p>
+      <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <button type="button" class="button primary small-button" data-export="full-json">Download Full Backup</button>
+        <button type="button" class="button ghost small-button" id="btn-dismiss-quota-warning">Dismiss</button>
+      </div>
+    </section>`);
+  }
+
+  if (waitingServiceWorker && !dismissedSwUpdate) {
+    banners.push(`<section id="sw-update-banner" class="data-card" role="status" style="margin:12px 16px 0; border:1px solid var(--line); background:var(--paper);">
+      <p class="eyebrow">UPDATE AVAILABLE</p>
+      <p style="margin-bottom:8px; font-size:13px;">A newer offline version of LEAN MODE is ready on this device.</p>
+      <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <button type="button" class="button primary small-button" id="btn-reload-sw-update">Update &amp; Reload</button>
+        <button type="button" class="button ghost small-button" id="btn-dismiss-sw-update">Later</button>
       </div>
     </section>`);
   }
@@ -595,7 +646,12 @@ function todayView() {
     </section>
 
     ${entries.length
-      ? `<div class="meal-list">${entries.map(foodCard).join("")}</div>`
+      ? (() => {
+        const visibleEntries = entries.slice(0, todayFoodVisibleLimit);
+        const remainingCount = entries.length - visibleEntries.length;
+        return `<div class="meal-list">${visibleEntries.map(foodCard).join("")}</div>
+          ${remainingCount > 0 ? `<button type="button" class="button ghost" id="btn-show-more-foods" style="margin-top:10px; width:100%;">Show ${Math.min(FOOD_LOG_PAGE_SIZE, remainingCount)} more entries (${remainingCount} remaining)</button>` : ""}`;
+      })()
       : empty("Nothing logged yet", "Add food when you eat. This tracker never assumes a meal or fills in data for you.", "Log food", "food")
     }
   </main>`;
@@ -603,14 +659,16 @@ function todayView() {
 
 function foodCard(entry) {
   const photoId = entry.photoId;
+  const safeId = esc(entry.id || "");
+  const safeUnit = entry.quantityUnit ? esc(entry.quantityUnit.replace("(s)", entry.amount === 1 ? "" : "s")) : "";
   const portionInfo = entry.amount && entry.quantityUnit
-    ? ` · ${entry.amount} ${entry.quantityUnit.replace("(s)", entry.amount === 1 ? "" : "s")}`
+    ? ` · ${number(entry.amount)} ${safeUnit}`
     : entry.amountMl
-      ? ` · ${entry.amountMl} ml`
+      ? ` · ${number(entry.amountMl)} ml`
       : "";
-  return `<article class="food-card" data-entry-id="${entry.id}">
-    <div class="food-icon" id="food-icon-${entry.id}">
-      ${photoId ? `<img src="" id="photo-thumb-${entry.id}" alt="Food thumbnail" />` : "≈"}
+  return `<article class="food-card" data-entry-id="${safeId}">
+    <div class="food-icon" id="food-icon-${safeId}">
+      ${photoId ? `<img src="" id="photo-thumb-${safeId}" alt="Food thumbnail" />` : "≈"}
     </div>
     <div class="food-main">
       <div>
@@ -621,8 +679,8 @@ function foodCard(entry) {
       <p>P ${number(entry.protein)}g · C ${number(entry.carbs)}g · F ${number(entry.fat)}g · Fi ${number(entry.fibre)}g</p>
     </div>
     <div class="card-actions">
-      <button type="button" data-edit-food="${entry.id}" aria-label="Edit ${esc(entry.name)}">Edit</button>
-      <button type="button" data-delete-food="${entry.id}" aria-label="Delete ${esc(entry.name)}">×</button>
+      <button type="button" data-edit-food="${safeId}" aria-label="Edit ${esc(entry.name)}">Edit</button>
+      <button type="button" data-delete-food="${safeId}" aria-label="Delete ${esc(entry.name)}">×</button>
     </div>
   </article>`;
 }
@@ -674,7 +732,7 @@ function estimatePreviewHtml(estimate, amount = "") {
             ? `${p} ml`
             : `${p} ${estimate.quantityUnit.replace("(s)", p === 1 ? "" : "s")}`;
           const isActive = Math.abs(qty - p) < 0.001 ? " active" : "";
-          return `<button type="button" class="amount-chip${isActive}" data-set-amount="${p}">${label}</button>`;
+          return `<button type="button" class="amount-chip${isActive}" data-set-amount="${p}">${esc(label)}</button>`;
         })
         .join("")}
             </div>
@@ -721,6 +779,24 @@ function foodView() {
       Food name in. Nutrition estimate out. This app logs your food; it does not prescribe meals or diet changes.
     </div>
 
+    ${(() => {
+      if (editing) return "";
+      const { recent, frequent } = getRecentAndFrequentFoods(data.entries, { limit: 5 });
+      if (!recent.length && !frequent.length) return "";
+      const renderChips = (items, showCount = false) => items.map(({ sample, count }) => `
+        <div style="display:inline-flex; align-items:center; gap:4px; background:var(--paper); border:1px solid var(--line); border-radius:999px; padding:4px 8px; font-size:12px;">
+          <button type="button" class="text-button" style="min-height:32px; padding:2px 4px; color:var(--ink);" data-prefill-food="${esc(sample.id)}" title="Prefill &amp; adjust">${esc(sample.name)} (${number(sample.calories)} kcal${showCount && count > 1 ? ` · ${count}×` : ""})</button>
+          <button type="button" class="button ghost small-button" style="padding:2px 8px; min-height:28px; font-size:11px;" data-quick-log-food="${esc(sample.id)}" aria-label="Quick log ${esc(sample.name)}">+ Log</button>
+        </div>
+      `).join("");
+      return `
+        <section class="card" style="margin-bottom:12px; padding:12px;">
+          ${recent.length ? `<p class="eyebrow" style="margin:0 0 6px;">RECENT FOODS</p><div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:${frequent.length ? "10px" : "0"};">${renderChips(recent)}</div>` : ""}
+          ${frequent.length ? `<p class="eyebrow" style="margin:0 0 6px;">FREQUENT FOODS</p><div style="display:flex; flex-wrap:wrap; gap:6px;">${renderChips(frequent, true)}</div>` : ""}
+        </section>
+      `;
+    })()}
+
     <form id="food-form" class="form-card">
       <div class="tab-switch">
         <label class="tab-pill"><input type="radio" name="entryMode" value="estimate" ${isEditingManual ? "" : "checked"} /> <span>Indian Estimator</span></label>
@@ -739,18 +815,21 @@ function foodView() {
       <!-- Manual & Custom section -->
       <div id="manual-section" class="manual-fields ${isEditingManual ? "" : "hidden"}">
         <div class="two">
-          <label>Calories (kcal) * <input id="manual-calories" name="calories" type="number" min="0" max="10000" value="${item.calories || ""}" /></label>
-          <label>Protein (g) <input id="manual-protein" name="protein" type="number" min="0" max="500" step="0.1" value="${item.protein || ""}" /></label>
+          <label>Calories (kcal) * <input id="manual-calories" name="calories" type="number" min="0" max="${NUTRITION_LIMITS.calories}" value="${item.calories || ""}" /></label>
+          <label>Protein (g) <input id="manual-protein" name="protein" type="number" min="0" max="${NUTRITION_LIMITS.protein}" step="0.1" value="${item.protein || ""}" /></label>
         </div>
         <div class="three">
-          <label>Carbs (g) <input id="manual-carbs" name="carbs" type="number" min="0" max="1000" step="0.1" value="${item.carbs || ""}" /></label>
-          <label>Fat (g) <input id="manual-fat" name="fat" type="number" min="0" max="500" step="0.1" value="${item.fat || ""}" /></label>
-          <label>Fibre (g) <input id="manual-fibre" name="fibre" type="number" min="0" max="200" step="0.1" value="${item.fibre || ""}" /></label>
+          <label>Carbs (g) <input id="manual-carbs" name="carbs" type="number" min="0" max="${NUTRITION_LIMITS.carbs}" step="0.1" value="${item.carbs || ""}" /></label>
+          <label>Fat (g) <input id="manual-fat" name="fat" type="number" min="0" max="${NUTRITION_LIMITS.fat}" step="0.1" value="${item.fat || ""}" /></label>
+          <label>Fibre (g) <input id="manual-fibre" name="fibre" type="number" min="0" max="${NUTRITION_LIMITS.fibre}" step="0.1" value="${item.fibre || ""}" /></label>
         </div>
         <label class="checkbox-label">
           <input type="checkbox" id="save-custom-food" name="saveCustomFood" />
           <span>Save as reusable Custom Food in local library</span>
         </label>
+        <div style="margin-top:8px;">
+          <button type="button" class="text-button" data-action="custom_foods_manager">Manage Custom Foods (${(data.customFoods || []).length})</button>
+        </div>
       </div>
 
       <!-- Local Photo Attachment -->
@@ -775,6 +854,21 @@ function foodView() {
 }
 
 // ---------------- PROFILE VIEW ----------------
+function calorieRecommendationBodyHtml(rec) {
+  return `
+    <div style="font-size:12px; line-height:1.45;">
+      ${rec.bmi !== null ? `<div><strong>Calculated BMI:</strong> ${esc(rec.bmi)} (${esc(rec.bmiCategory)})</div>` : (rec.bmiCategory ? `<div><strong>Screening status:</strong> ${esc(rec.bmiCategory)}</div>` : "")}
+      ${rec.bmr !== null ? `<div><strong>Estimated BMR:</strong> ${number(rec.bmr)} kcal/day</div>` : ""}
+      ${rec.tdee !== null ? `<div><strong>Estimated TDEE / Maintenance:</strong> ${number(rec.tdee)} kcal/day</div>` : ""}
+      <div><strong>Recommended approach:</strong> ${esc(rec.approach)}</div>
+      ${rec.suggestedTarget !== null ? `<div><strong>Suggested daily calorie target:</strong> ${number(rec.suggestedTarget)} kcal/day</div>` : ""}
+      <p style="margin:6px 0;">${esc(rec.explanation)}</p>
+      ${rec.suggestedTarget !== null ? `<button type="button" class="button ghost small-button" id="btn-use-suggested-calories" data-suggested-calories="${esc(rec.suggestedTarget)}" style="margin-bottom:6px;">Use suggested target (${number(rec.suggestedTarget)} kcal)</button>` : ""}
+      <p style="font-size:11px; color:var(--muted); margin:4px 0 0;">${esc(rec.disclaimer)}</p>
+    </div>
+  `;
+}
+
 function profileView() {
   const p = data.profile;
   const bmr = calculateBmr(p);
@@ -818,6 +912,10 @@ function profileView() {
         </label>
       </div>
 
+      <label>Target Weight (kg)
+        <input name="weightTarget" type="number" min="20" max="400" step="0.1" value="${esc(p.weightTarget || "")}" placeholder="Optional" />
+      </label>
+
       <div class="two">
         <label>Lower Waist (cm)
           <input name="lowerWaist" type="number" min="20" max="250" step="0.1" value="${p.lowerWaist || ""}" placeholder="Baseline" />
@@ -827,14 +925,54 @@ function profileView() {
         </label>
       </div>
 
-      <label>Activity used for TDEE
-        <select name="activity">
+      <div class="field-group" id="tdee-activity-group">
+        <div class="field-label-row">
+          <label for="profile-activity" style="margin:0;">Activity used for TDEE</label>
+          <button type="button" class="info-icon-btn" id="btn-tdee-info" aria-label="Explain activity levels" aria-expanded="false" aria-controls="tdee-info-popover">i</button>
+        </div>
+        <div id="tdee-info-popover" class="info-popover" role="region" aria-labelledby="tdee-info-title" hidden>
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+            <strong id="tdee-info-title" style="font-size:13px;">What is Activity Level?</strong>
+            <button type="button" class="text-button" id="btn-tdee-info-close" style="min-height:28px; padding:2px 6px;" aria-label="Close activity level explanation">×</button>
+          </div>
+          <p style="font-size:12px; line-height:1.45; margin:6px 0 8px;">
+            TDEE (Total Daily Energy Expenditure) estimates how many calories you burn per day based on your body and overall activity.
+          </p>
+          <ul style="font-size:12px; line-height:1.45; margin:0 0 8px; padding-left:16px;">
+            <li><strong>Sedentary (1.2):</strong> Mostly sitting, little exercise or walking.</li>
+            <li><strong>Light (1.375):</strong> Some daily movement or light exercise around 1–3 days per week.</li>
+            <li><strong>Moderate (1.55):</strong> Regular moderate exercise around 3–5 days per week.</li>
+            <li><strong>Very active (1.725):</strong> Hard exercise most days or a physically demanding daily routine.</li>
+          </ul>
+          <p style="font-size:11px; color:var(--muted); line-height:1.45; margin:0;">
+            Choose the option that best represents your typical weekly routine, including exercise, walking, work and everyday movement. Do not choose based only on your most active day. If uncertain between two levels, start with the lower one and adjust based on your progress.
+          </p>
+        </div>
+        <select id="profile-activity" name="activity">
           <option value="1.2" ${p.activity === "1.2" ? "selected" : ""}>Sedentary (1.2)</option>
           <option value="1.375" ${p.activity === "1.375" ? "selected" : ""}>Light (1.375)</option>
           <option value="1.55" ${p.activity === "1.55" ? "selected" : ""}>Moderate (1.55)</option>
           <option value="1.725" ${p.activity === "1.725" ? "selected" : ""}>Very active (1.725)</option>
         </select>
-      </label>
+      </div>
+
+      <div class="two">
+        <label>Training Level (Volume Landmarks)
+          <select name="traineeLevel">
+            <option value="beginner" ${(p.traineeLevel || "intermediate") === "beginner" ? "selected" : ""}>Beginner (0.75×)</option>
+            <option value="intermediate" ${(p.traineeLevel || "intermediate") === "intermediate" ? "selected" : ""}>Intermediate (1.0×)</option>
+            <option value="advanced" ${(p.traineeLevel || "intermediate") === "advanced" ? "selected" : ""}>Advanced (1.25×)</option>
+          </select>
+        </label>
+        <label>Progression Mode
+          <select name="progressionMode">
+            <option value="linear" ${(p.progressionMode || "linear") === "linear" ? "selected" : ""}>Linear Progression</option>
+            <option value="greyskull" ${(p.progressionMode || "linear") === "greyskull" ? "selected" : ""}>Greyskull LP</option>
+            <option value="double" ${(p.progressionMode || "linear") === "double" ? "selected" : ""}>Double Progression</option>
+            <option value="off" ${(p.progressionMode || "linear") === "off" ? "selected" : ""}>Off</option>
+          </select>
+        </label>
+      </div>
 
       ${bmr
       ? `<div class="calc">
@@ -854,21 +992,88 @@ function profileView() {
       : ""
     }
 
-      <div class="two">
-        <label>Daily calorie target
-          <input name="targetCalories" type="number" min="1" max="10000" value="${p.targetCalories}" placeholder="Optional" />
-        </label>
-        <label>Goal label
-          <select name="goal">
-            <option value="maintain" ${p.goal === "maintain" ? "selected" : ""}>Maintain</option>
-            <option value="cut" ${p.goal === "cut" ? "selected" : ""}>Cut</option>
-            <option value="gain" ${p.goal === "gain" ? "selected" : ""}>Gain</option>
-          </select>
-        </label>
+      <div class="field-group" id="calorie-target-group">
+        <div class="field-label-row">
+          <label for="profile-target-calories" style="margin:0;">Daily calorie target</label>
+          <button type="button" class="info-icon-btn" id="btn-calorie-info" aria-label="Explain daily calorie target recommendation" aria-expanded="false" aria-controls="calorie-info-popover">i</button>
+        </div>
+        <div id="calorie-info-popover" class="info-popover" role="region" aria-labelledby="calorie-info-title" hidden>
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:6px;">
+            <strong id="calorie-info-title" style="font-size:13px;">Daily Calorie Target Assessment</strong>
+            <button type="button" class="text-button" id="btn-calorie-info-close" style="min-height:28px; padding:2px 6px;" aria-label="Close calorie target recommendation">×</button>
+          </div>
+          <div id="calorie-info-popover-body">
+            ${calorieRecommendationBodyHtml(assessCalorieTargetRecommendation(p))}
+          </div>
+        </div>
+        <input id="profile-target-calories" name="targetCalories" type="number" min="1" max="10000" value="${p.targetCalories}" placeholder="Optional" />
       </div>
       <p class="form-help">Leave calorie target blank to use the TDEE estimate. This is a calculation, not a meal plan or food recommendation.</p>
 
-      <h3>Daily macro targets (optional)</h3>
+      ${(() => {
+        const resolved = resolveProfileGoal(p);
+        const badgeText = resolved.isManual ? "Manually selected" : "Auto-suggested";
+        const reasonText = resolved.isManual
+          ? `Manual goal override active. Automatic suggestion based on current profile: ${resolved.recommendation.label}.`
+          : resolved.recommendation.reason;
+        return `
+          <div id="goal-status-card" style="padding:12px; background:var(--paper); border:1px solid var(--line); border-radius:12px; margin:8px 0 12px;">
+            <input type="hidden" name="goalMode" id="profile-goal-mode" value="${resolved.isManual ? "manual" : "auto"}" />
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <div id="goal-status-display">
+                <span style="font-size:11px; text-transform:uppercase; letter-spacing:0.04em; color:var(--muted); font-weight:700;">GOAL</span>
+                <div style="display:flex; align-items:center; gap:8px; margin-top:2px;">
+                  <strong id="goal-status-label" style="font-size:16px;">${esc(resolved.label)}</strong>
+                  <span id="goal-status-badge" class="tag-badge" style="font-size:11px;">${esc(badgeText)}</span>
+                </div>
+              </div>
+              <button type="button" class="text-button" id="btn-toggle-goal-override" aria-expanded="false" aria-controls="goal-override-panel">Change goal</button>
+            </div>
+            <p id="goal-status-reason" class="form-help" style="margin:6px 0 0; font-size:12px; line-height:1.45;">${esc(reasonText)}</p>
+            <div id="goal-override-panel" style="margin-top:10px; padding-top:10px; border-top:1px dashed var(--line);" hidden>
+              <label for="profile-goal-select">Manual Goal Override
+                <select id="profile-goal-select" name="goal">
+                  <option value="maintain" ${resolved.goal === "maintain" ? "selected" : ""}>Maintain</option>
+                  <option value="cut" ${resolved.goal === "cut" ? "selected" : ""}>Lose (Cut)</option>
+                  <option value="gain" ${resolved.goal === "gain" ? "selected" : ""}>Gain</option>
+                </select>
+              </label>
+              <div style="margin-top:6px;">
+                <button type="button" class="text-button" id="btn-use-auto-goal">Use automatic recommendation</button>
+              </div>
+            </div>
+          </div>
+        `;
+      })()}
+
+      <div class="field-group" id="macro-targets-group" style="margin-top:14px;">
+        <div class="field-label-row">
+          <h3 style="margin:0;">Daily macro targets (optional)</h3>
+          <button type="button" class="info-icon-btn" id="btn-macro-info" aria-label="How to calculate macro targets" aria-expanded="false" aria-controls="macro-info-popover">i</button>
+        </div>
+        <div id="macro-info-popover" class="info-popover" role="region" aria-labelledby="macro-info-title" hidden>
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:6px;">
+            <strong id="macro-info-title" style="font-size:13px;">How to calculate your macro targets</strong>
+            <button type="button" class="text-button" id="btn-macro-info-close" style="min-height:28px; padding:2px 6px;" aria-label="Close macro target guide">×</button>
+          </div>
+          <p style="font-size:12px; line-height:1.45; margin:0 0 6px;">
+            LEAN MODE lets you track your daily protein, carbohydrates, fat and fibre targets. You can calculate your protein, carbohydrate and fat targets using the Calculator.net Macro Calculator.
+          </p>
+          <ol style="font-size:12px; line-height:1.45; margin:0 0 8px; padding-left:18px;">
+            <li>Open Calculator.net Macro Calculator.</li>
+            <li>Select Metric Units if you use kilograms and centimetres.</li>
+            <li>Enter your age, gender, height and weight.</li>
+            <li>Select your activity level.</li>
+            <li>Choose your goal (weight loss, maintenance or weight gain).</li>
+            <li>Click Calculate.</li>
+            <li>Enter the calculated Protein, Carbs and Fat values into the corresponding LEAN MODE fields.</li>
+          </ol>
+          <a class="button ghost small-button" href="https://www.calculator.net/macro-calculator.html" target="_blank" rel="noopener noreferrer" style="margin-bottom:8px;">Open Calculator.net Macro Calculator</a>
+          <p style="font-size:11px; color:var(--muted); line-height:1.45; margin:0;">
+            Fibre is optional and is not separately calculated by this website. You can leave the fibre field empty if you do not have a separate target.
+          </p>
+        </div>
+      </div>
       <div class="four">
         <label>Protein (g) <input name="proteinTarget" type="number" min="0" value="${p.proteinTarget}" /></label>
         <label>Carbs (g) <input name="carbsTarget" type="number" min="0" value="${p.carbsTarget}" /></label>
@@ -928,6 +1133,19 @@ function progressView() {
     targetRefVal = null;
     maxVal = Math.max(60, ...analytics.days.map((d) => d.minutes), 20);
     barColor = "#8b5cf6";
+  } else if (progressMetric === "fibre") {
+    metricLabel = "Daily Fibre";
+    metricUnit = "g";
+    targetRefVal = Number(data.profile.fibreTarget) || null;
+    maxVal = Math.max(targetRefVal || 30, ...analytics.days.map((d) => d.totals.fibre || 0), 10);
+    barColor = "#65a30d";
+  } else if (progressMetric === "hydration") {
+    metricLabel = "Daily Hydration";
+    metricUnit = "ml";
+    const wNum = Number(data.profile.weight);
+    targetRefVal = Number.isFinite(wNum) && wNum > 0 ? calculateWaterTarget(wNum) : null;
+    maxVal = Math.max(targetRefVal || 2500, ...analytics.days.map((d) => d.waterMl || 0), 500);
+    barColor = "#0284c7";
   }
 
   // Target reference line (Bklit style dashed guide)
@@ -949,6 +1167,8 @@ function progressView() {
       else if (progressMetric === "protein") val = d.totals.protein;
       else if (progressMetric === "sets") val = d.sets;
       else if (progressMetric === "minutes") val = d.minutes;
+      else if (progressMetric === "fibre") val = d.totals.fibre || 0;
+      else if (progressMetric === "hydration") val = d.hasHydration ? d.waterMl : 0;
 
       const isSelected = selectedProgressDate === d.date;
       const heightPercent = maxVal ? Math.min(100, Math.max(val ? 10 : 3, Math.round((val / maxVal) * 100))) : 3;
@@ -1062,7 +1282,7 @@ function progressView() {
             <p style="margin:4px 0 2px; font-size:11px; color:var(--ink);">
               ${d.workouts.map((w) => `<strong>${esc(w.title || w.type || "Workout")}</strong>${w.exercises?.length ? ` (${w.exercises.length} exercise${w.exercises.length === 1 ? "" : "s"})` : ""}`).join(" · ")}
             </p>
-            ${d.primaryMuscles.length ? `<p style="margin:2px 0 0; font-size:11px; color:var(--muted);"><strong>Muscles stimulated:</strong> ${d.primaryMuscles.map((mId) => CANONICAL_CATALOG.find((c) => c.id === mId)?.name || mId).join(", ")}</p>` : ""}
+            ${d.primaryMuscles.length ? `<p style="margin:2px 0 0; font-size:11px; color:var(--muted);"><strong>Muscles stimulated:</strong> ${d.primaryMuscles.map((mId) => esc(CANONICAL_CATALOG.find((c) => c.id === mId)?.name || mId)).join(", ")}</p>` : ""}
           </div>`
         : `<p style="margin:6px 0 0; font-size:11px; color:var(--muted); padding-top:6px; border-top:1px dashed var(--line);">Rest day — no workouts recorded.</p>`;
 
@@ -1086,8 +1306,8 @@ function progressView() {
           ${workoutSummary}
           ${measurementSummary}
           <div style="display:flex; gap:6px; margin-top:12px; flex-wrap:wrap;">
-            <button type="button" class="button ghost small-button" data-nav-day="today" data-date="${d.date}">Open in Today ↗</button>
-            <button type="button" class="button ghost small-button" data-nav-day="workouts" data-date="${d.date}">Open in Training ↗</button>
+            <button type="button" class="button ghost small-button" data-nav-day="today" data-date="${esc(d.date)}">Open in Today ↗</button>
+            <button type="button" class="button ghost small-button" data-nav-day="workouts" data-date="${esc(d.date)}">Open in Training ↗</button>
           </div>
         </div>
       `;
@@ -1134,6 +1354,8 @@ function progressView() {
           <button type="button" class="${progressMetric === "protein" ? "active" : ""}" data-progress-metric="protein">Protein</button>
           <button type="button" class="${progressMetric === "sets" ? "active" : ""}" data-progress-metric="sets">Training Sets</button>
           <button type="button" class="${progressMetric === "minutes" ? "active" : ""}" data-progress-metric="minutes">Active Mins</button>
+          <button type="button" class="${progressMetric === "fibre" ? "active" : ""}" data-progress-metric="fibre">Fibre</button>
+          <button type="button" class="${progressMetric === "hydration" ? "active" : ""}" data-progress-metric="hydration">Hydration</button>
           <button type="button" class="${progressMetric === "1rm" ? "active" : ""}" data-progress-metric="1rm">1RM Strength</button>
         </div>
 
@@ -1306,12 +1528,50 @@ function progressView() {
 
         ${(() => {
       const trend = computeWeightTrend(data.measurements);
-      if (!trend || trend.length === 0) return "";
+      const hasTarget = String(data.profile.weightTarget ?? "").trim() !== "";
+      if (!trend || trend.length === 0) {
+        if (hasTarget) return "";
+        return `
+            <div style="margin-top:12px; padding:12px; background:var(--card); border:1px solid var(--line); border-radius:12px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                <div>
+                  <p class="eyebrow" style="margin:0 0 2px;">EWMA WEIGHT TREND (7-DAY SMOOTHING)</p>
+                  <h3 style="margin:0; font-size:16px;">No weight history yet</h3>
+                </div>
+                <small style="color:var(--muted); font-size:10px;">Log check-ins to track your smoothed trend</small>
+              </div>
+              <div style="margin-top:10px; padding-top:8px; border-top:1px dashed var(--line); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                <div>
+                  <small style="font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700;">GOAL FORECASTER (NO TARGET SET)</small>
+                  <div style="font-size:12px; font-weight:600; margin-top:2px;">
+                    Weight history is not available yet. Set a target weight in Profile to see goal projections.
+                  </div>
+                </div>
+                <button type="button" class="text-button" data-nav="profile">Set target in Profile</button>
+              </div>
+            </div>
+          `;
+      }
       const latest = trend[trend.length - 1];
       const forecast = forecastWeightGoal(data.measurements, data.profile.weightTarget);
 
       let forecastHtml = "";
-      if (forecast.status !== "no_data" && forecast.status !== "no_goal") {
+      if (!hasTarget || forecast.status === "no_goal") {
+        const trendSummary = trend.length >= 2
+          ? `Trend: ${latest.trendWeight} kg (from ${trend[0].trendWeight} kg)`
+          : `Latest observed weight: ${latest.rawWeight} kg`;
+        forecastHtml = `
+              <div style="margin-top:10px; padding-top:8px; border-top:1px dashed var(--line); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                <div>
+                  <small style="font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700;">GOAL FORECASTER (NO TARGET SET)</small>
+                  <div style="font-size:12px; font-weight:600; margin-top:2px;">
+                    ${esc(trendSummary)} · Set a target weight in Profile to see goal projections.
+                  </div>
+                </div>
+                <button type="button" class="text-button" data-nav="profile">Set target in Profile</button>
+              </div>
+            `;
+      } else if (forecast.status !== "no_data") {
         let statusBadgeClass = "tag-badge";
         let statusColor = "#3b6b32";
         let statusBg = "#eaf2e8";
@@ -1334,12 +1594,12 @@ function progressView() {
         forecastHtml = `
               <div style="margin-top:10px; padding-top:8px; border-top:1px dashed var(--line); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
                 <div>
-                  <small style="font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700;">GOAL FORECASTER (${data.profile.weightTarget} kg Target)</small>
+                  <small style="font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700;">GOAL FORECASTER (${esc(data.profile.weightTarget)} kg Target)</small>
                   <div style="font-size:12px; font-weight:600; margin-top:2px;">
                     Rate: ${forecast.weeklyRate !== null ? `${forecast.weeklyRate > 0 ? "+" : ""}${forecast.weeklyRate} kg/week` : "Estimating"} · ${forecast.kgRemaining !== undefined ? `${forecast.kgRemaining} kg to goal` : ""}
                   </div>
                 </div>
-                <span class="${statusBadgeClass}" style="background:${statusBg}; color:${statusColor}; font-size:11px; font-weight:700;">${statusText}</span>
+                <span class="${statusBadgeClass}" style="background:${statusBg}; color:${statusColor}; font-size:11px; font-weight:700;">${esc(statusText)}</span>
               </div>
             `;
       }
@@ -1360,6 +1620,47 @@ function progressView() {
             </div>
           `;
     })()}
+        ${renderWeightWaistChartSvg(data.measurements, { rangeDays: progressRange, endDate: activeDate })}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">MEASUREMENTS</p>
+          <h2>Check-in History</h2>
+        </div>
+        <button type="button" class="pill-btn" data-action="measurement">+ Log Check-in</button>
+      </div>
+      <div class="metric-list">
+        ${(() => {
+          const sorted = [...(data.measurements || [])].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+          if (sorted.length === 0) {
+            return `<p class="empty-state">No check-ins logged yet. Tap "+ Log Check-in" to record your weight or waist.</p>`;
+          }
+          return sorted.map((m) => {
+            const parts = [];
+            if (m.weight !== undefined && m.weight !== null && m.weight !== "") parts.push(`${esc(m.weight)} kg`);
+            const waistVal = m.waist !== undefined && m.waist !== null && m.waist !== "" ? m.waist : m.lowerWaist;
+            if (waistVal !== undefined && waistVal !== null && waistVal !== "") parts.push(`Waist ${esc(waistVal)} cm`);
+            if (m.upperAbdomen !== undefined && m.upperAbdomen !== null && m.upperAbdomen !== "") parts.push(`Abdomen ${esc(m.upperAbdomen)} cm`);
+            const summary = parts.length > 0 ? parts.join(" · ") : "Check-in";
+            const noteHtml = m.note ? `<div style="font-size:12px; color:var(--muted); margin-top:2px;">${esc(m.note)}</div>` : "";
+            return `
+              <div class="metric-row" style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:10px 0; border-bottom:1px solid var(--line);">
+                <div>
+                  <strong style="font-size:13px;">${esc(dateLabel(m.date))}</strong>
+                  <div style="font-size:13px; color:var(--ink); margin-top:2px;">${summary}</div>
+                  ${noteHtml}
+                </div>
+                <div style="display:flex; gap:6px; flex-shrink:0;">
+                  <button type="button" class="text-button" data-edit-measurement="${esc(m.id)}">Edit</button>
+                  <button type="button" class="text-button danger" data-delete-measurement="${esc(m.id)}">Delete</button>
+                </div>
+              </div>
+            `;
+          }).join("");
+        })()}
       </div>
     </section>
   </main>`;
@@ -1405,7 +1706,8 @@ function renderInspectCard(mId, heatmapData) {
 
   const weeklyVolume = calculateWeeklyMuscleVolume(data.workouts, activeDate);
   const weeklySets = weeklyVolume[mId] || 0;
-  const landmark = evaluateVolumeStatus(mId, weeklySets, "intermediate");
+  const traineeLevel = normalizeTraineeLevel(data?.profile?.traineeLevel) || "intermediate";
+  const landmark = evaluateVolumeStatus(mId, weeklySets, traineeLevel);
 
   return `
     <div class="muscle-inspect-card" role="region" aria-label="Inspected muscle details">
@@ -1427,7 +1729,7 @@ function renderInspectCard(mId, heatmapData) {
           <span class="tag-badge" style="background:${landmark.color}22; color:${landmark.color}; font-weight:700; font-size:10px;">${esc(landmark.label)}</span>
         </div>
         <p style="margin:3px 0 0; font-size:11px; color:var(--ink);">${esc(landmark.description)}</p>
-        <div style="display:flex; gap:8px; font-size:10px; color:var(--muted); margin-top:3px; font-family:'DM Mono', monospace;">
+        <div style="display:flex; gap:8px; font-size:10px; color:var(--muted); margin-top:3px; font-family:var(--font-mono);">
           <span>MV: ${landmark.mv}</span>
           <span>MEV: ${landmark.mev}</span>
           <span>MAV: ${landmark.mavMin}–${landmark.mavMax}</span>
@@ -1515,14 +1817,15 @@ function renderWorkoutSessionsList(sessionsOnActiveDate, date) {
             </div>
             <div>${badgeHtml}</div>
             <p style="margin-top:4px;">
-              ${x.type ? esc(x.type) : "Session"}${x.minutes ? ` · ${x.minutes} min` : ""}${x.distance ? ` · ${x.distance} km` : ""}${x.note ? ` · ${esc(x.note)}` : ""}
+              ${x.type ? esc(x.type) : "Session"}${x.minutes ? ` · ${number(x.minutes)} min` : ""}${x.distance ? ` · ${esc(x.distance)} km` : ""}${x.note ? ` · ${esc(x.note)}` : ""}
             </p>
             ${exerciseSnippet}
-            <time>${x.date ? dateLabel(x.date) : "Date unrecorded"}${x.time ? ` at ${x.time}` : ""}</time>
+            <time>${x.date ? dateLabel(x.date) : "Date unrecorded"}${x.time ? ` at ${esc(x.time)}` : ""}</time>
           </div>
           <div class="card-actions">
-            <button type="button" data-edit-workout="${x.id}" aria-label="Edit session">Edit</button>
-            <button type="button" data-delete-workout="${x.id}" aria-label="Delete session">×</button>
+            <button type="button" data-repeat-workout="${esc(x.id)}" aria-label="Repeat session">Repeat</button>
+            <button type="button" data-edit-workout="${esc(x.id)}" aria-label="Edit session">Edit</button>
+            <button type="button" data-delete-workout="${esc(x.id)}" aria-label="Delete session">×</button>
           </div>
         </article>`;
       })
@@ -1803,58 +2106,7 @@ function workoutView() {
   `;
 
   // 2. Estimated Recovery Tracker calculation
-  const allRecovery = calculateAllMuscleRecovery(data.workouts, data.recoveryHours, data.recoveryOverrides, new Date());
-
   const recoveryCardsHtml = renderWorkoutRecoveryCardsHtml();
-  const allRecoveryLegacy = allRecovery.map((item) => {
-    let badgeClass = "badge-unlogged";
-    let badgeText = item.statusLabel;
-
-    if (item.state === "completed" || item.state === "override-completed") {
-      badgeClass = "badge-completed";
-      badgeText = item.isOverridden ? "Override: Completed" : "Window Completed";
-    } else if (item.state === "in-progress" || item.state === "override-in-progress") {
-      badgeClass = "badge-in-progress";
-      badgeText = item.isOverridden ? "Override: In progress" : "In Progress";
-    } else if (item.state === "date-only") {
-      badgeClass = "badge-date-only";
-      badgeText = item.isOverridden ? (item.overrideState === "completed" ? "Override: Completed" : "Override: In progress") : "Date-Only Estimate";
-    } else if (item.state === "invalid-future") {
-      badgeClass = "badge-future";
-      badgeText = "Future timestamp";
-    } else if (item.state === "unlogged") {
-      badgeClass = "badge-unlogged";
-      badgeText = "No primary session";
-    }
-
-    let actionsHtml = "";
-    if (item.hasSession) {
-      if (item.isOverridden) {
-        actionsHtml = `<button type="button" class="button small-button ghost" data-recovery-revert="${item.muscleId}" aria-label="Revert ${esc(item.muscleName)} override">Revert override</button>`;
-      } else {
-        const isCurrentlyCompleted = item.state === "completed";
-        actionsHtml = `
-          <button type="button" class="button small-button ghost" data-recovery-override="${item.muscleId}" data-target-state="${isCurrentlyCompleted ? 'in-progress' : 'completed'}" aria-label="Set ${esc(item.muscleName)} override">
-            ${isCurrentlyCompleted ? 'Override: Mark in progress' : 'Override: Mark complete'}
-          </button>
-        `;
-      }
-    }
-
-    return `
-      <article class="recovery-card" data-muscle-recovery="${item.muscleId}">
-        <div class="recovery-card-head">
-          <div>
-            <h4 class="recovery-card-title">${esc(item.muscleName)}</h4>
-            <span style="font-size:11px; color:var(--muted);">${item.configuredDurationHours}h window</span>
-          </div>
-          <span class="detail-badge ${badgeClass}">${badgeText}</span>
-        </div>
-        <p class="recovery-card-details">${esc(item.details)}</p>
-        ${actionsHtml ? `<div class="recovery-card-actions">${actionsHtml}</div>` : ""}
-      </article>
-    `;
-  }).join("");
 
   const recoveryHtml = `
     <section class="section-head" style="margin-top:20px;">
@@ -1981,7 +2233,7 @@ function workoutEditorView() {
         <span style="font-size:20px;">⏱</span>
         <div>
           <span style="font-size:10px; font-weight:700; text-transform:uppercase; color:var(--muted); display:block;">REST TIMER (SOUND &amp; HAPTICS)</span>
-          <strong id="rest-timer-display" style="font-size:16px; font-family:'DM Mono', monospace;">${formatTimerSec(restTimerSeconds)}</strong>
+          <strong id="rest-timer-display" style="font-size:16px; font-family:var(--font-mono);">${formatTimerSec(restTimerSeconds)}</strong>
         </div>
       </div>
       <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
@@ -2174,7 +2426,7 @@ function dataView() {
       <small class="form-help" style="margin-bottom:8px; display:block;">Note: Standard JSON backups store complete structured logs and profile data. Meal photos remain stored in your local browser database unless you choose Full Backup.</small>
       <div class="two mt-2">
         <button type="button" class="button primary" data-export="json">Export JSON Backup (v${CURRENT_SCHEMA_VERSION})</button>
-        <button type="button" class="button ghost" data-export="full-json" id="btn-export-full">Export Full Backup with Photos</button>
+        <button type="button" class="button ghost" data-export="full-json" id="btn-export-full">Download Full Backup (Data + Photos)</button>
       </div>
       <div class="two mt-2">
         <button type="button" class="button ghost" data-export="foods">Export Food Logs (CSV)</button>
@@ -2195,6 +2447,12 @@ function dataView() {
         <button type="button" class="button danger-button" id="btn-replace-import">Replace All Data</button>
       </div>
       <small class="form-help">"Merge" combines records without duplicate entries. "Replace" completely overwrites local data.</small>
+    </section>
+
+    <section class="data-card" id="card-storage-health">
+      <h2>Local Storage Health</h2>
+      <p style="margin-bottom:6px;">Persistence: <strong>${storagePersistenceState.supported ? (storagePersistenceState.persisted ? "Protected (Persistent Storage granted)" : "Best-effort browser storage") : "Unavailable"}</strong></p>
+      ${storageQuotaState.supported ? `<p style="margin:0; font-size:13px; color:${storageQuotaState.isWarning ? "#b45309" : "var(--muted)"};">Estimated Quota Usage: ${(storageQuotaState.usage / (1024 * 1024)).toFixed(2)} MB / ${(storageQuotaState.quota / (1024 * 1024)).toFixed(0)} MB (${storageQuotaState.percent}%)</p>` : ""}
     </section>
 
     <section class="data-card" id="card-photo-diagnostics">
@@ -2386,7 +2644,7 @@ function customExerciseFormModalHtml(ceId = null) {
       <p class="eyebrow">${isEditing ? "EDIT EXERCISE" : "NEW EXERCISE"}</p>
       <h2 id="ce-form-title" style="margin-bottom:12px;">${isEditing ? "Update custom movement" : "Create custom movement"}</h2>
 
-      <form id="custom-exercise-form" data-ce-id="${existing?.id || ""}">
+      <form id="custom-exercise-form" data-ce-id="${esc(existing?.id || "")}">
         <label>Exercise Name *
           <input required name="name" maxlength="80" placeholder="e.g. Incline Cable Fly" value="${esc(existing?.name || "")}" />
         </label>
@@ -2496,7 +2754,7 @@ function plateCalculatorModalHtml(exIdx) {
           <div style="display:flex; justify-content:center; align-items:center; gap:12px; margin:8px 0;">
             <button type="button" class="button ghost" data-calc-plates-adjust="-5" style="font-size:16px; font-weight:700; width:40px; height:40px; border-radius:50%;">-5</button>
             <button type="button" class="button ghost" data-calc-plates-adjust="-2.5" style="font-size:13px; font-weight:700; width:36px; height:36px; border-radius:50%;">-2.5</button>
-            <span style="font-size:32px; font-weight:800; font-family:'DM Mono', monospace; min-width:110px;">${plateCalcTargetWeight} <small style="font-size:14px; font-weight:400;">kg</small></span>
+            <span style="font-size:32px; font-weight:800; font-family:var(--font-mono); min-width:110px;">${plateCalcTargetWeight} <small style="font-size:14px; font-weight:400;">kg</small></span>
             <button type="button" class="button ghost" data-calc-plates-adjust="2.5" style="font-size:13px; font-weight:700; width:36px; height:36px; border-radius:50%;">+2.5</button>
             <button type="button" class="button ghost" data-calc-plates-adjust="5" style="font-size:16px; font-weight:700; width:40px; height:40px; border-radius:50%;">+5</button>
           </div>
@@ -2524,12 +2782,99 @@ function plateCalculatorModalHtml(exIdx) {
   `;
 }
 
+function customFoodsListItemsHtml(query = "") {
+  const q = String(query || "").trim().toLowerCase();
+  const list = (data.customFoods || []).filter((cf) => !q || String(cf.name || "").toLowerCase().includes(q));
+  if (!list.length) {
+    return `<div class="empty" style="padding:16px;"><p class="form-help">${q ? "No custom foods match your search." : "No custom foods saved yet."}</p></div>`;
+  }
+  return list.map((cf) => `
+    <div class="picker-item" style="cursor:default;">
+      <div>
+        <div style="font-weight:700; font-size:14px;">${esc(cf.name)}</div>
+        <div style="font-size:11px; color:var(--muted);">
+          ${number(cf.calories)} kcal · P ${number(cf.protein || 0)}g · C ${number(cf.carbs || 0)}g · F ${number(cf.fat || 0)}g${cf.unit ? ` · per ${number(cf.baseAmount || 1)} ${esc(cf.unit)}` : ""}
+        </div>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <button type="button" class="button ghost small-button" data-edit-cf-id="${esc(cf.id)}">Edit</button>
+        <button type="button" class="btn-del-set" data-delete-cf-id="${esc(cf.id)}" aria-label="Delete ${esc(cf.name)}">×</button>
+      </div>
+    </div>
+  `).join("");
+}
+
+function customFoodsManagerModalHtml() {
+  return `<div class="modal-backdrop" id="modal-custom-foods" style="z-index:100;">
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="cf-mgr-title">
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
+      <p class="eyebrow">CUSTOM LIBRARY</p>
+      <h2 id="cf-mgr-title" style="margin-bottom:4px;">Custom Foods</h2>
+      <p class="form-help" style="margin-bottom:10px; font-size:11px;">
+        Editing or deleting a custom food definition does not alter previously logged food entries.
+      </p>
+      <div style="display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+        <input id="custom-food-search" type="search" placeholder="Search custom foods..." value="${esc(customFoodSearchQuery)}" style="flex:1; min-width:160px;" aria-label="Search custom foods" />
+        <button type="button" class="button primary small-button" id="btn-show-add-custom-food">+ Add Food</button>
+      </div>
+      <div class="exercise-picker-list" id="custom-foods-list" style="max-height:260px;">
+        ${customFoodsListItemsHtml(customFoodSearchQuery)}
+      </div>
+    </section>
+  </div>`;
+}
+
+function customFoodFormModalHtml(cfId = null) {
+  const existing = cfId ? (data.customFoods || []).find((c) => c.id === cfId) : null;
+  return `<div class="modal-backdrop" id="modal-custom-food-form" style="z-index:110;">
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="cf-form-title">
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
+      <p class="eyebrow">${existing ? "EDIT CUSTOM FOOD" : "NEW CUSTOM FOOD"}</p>
+      <h2 id="cf-form-title">${existing ? "Update Custom Food" : "Create Custom Food"}</h2>
+      <form id="custom-food-form" data-edit-cf-id="${esc(cfId || "")}">
+        <label>Food Name *
+          <input required name="name" maxlength="100" value="${esc(existing?.name || "")}" placeholder="e.g. Homemade Protein Shake" />
+        </label>
+        <div class="two">
+          <label>Calories (kcal) * <input required name="calories" type="number" min="0" max="${NUTRITION_LIMITS.calories}" value="${esc(existing?.calories ?? "")}" /></label>
+          <label>Protein (g) <input name="protein" type="number" min="0" max="${NUTRITION_LIMITS.protein}" step="0.1" value="${esc(existing?.protein ?? "")}" /></label>
+        </div>
+        <div class="three">
+          <label>Carbs (g) <input name="carbs" type="number" min="0" max="${NUTRITION_LIMITS.carbs}" step="0.1" value="${esc(existing?.carbs ?? "")}" /></label>
+          <label>Fat (g) <input name="fat" type="number" min="0" max="${NUTRITION_LIMITS.fat}" step="0.1" value="${esc(existing?.fat ?? "")}" /></label>
+          <label>Fibre (g) <input name="fibre" type="number" min="0" max="${NUTRITION_LIMITS.fibre}" step="0.1" value="${esc(existing?.fibre ?? "")}" /></label>
+        </div>
+        <div class="two">
+          <label>Unit (optional)
+            <select name="unit">
+              <option value="" ${!existing?.unit ? "selected" : ""}>Standard serving</option>
+              <option value="ml" ${existing?.unit === "ml" ? "selected" : ""}>ml (liquid)</option>
+              <option value="g" ${existing?.unit === "g" ? "selected" : ""}>g (grams)</option>
+              <option value="bowl(s)" ${existing?.unit === "bowl(s)" ? "selected" : ""}>bowl(s)</option>
+              <option value="scoop(s)" ${existing?.unit === "scoop(s)" ? "selected" : ""}>scoop(s)</option>
+            </select>
+          </label>
+          <label>Base Amount
+            <input name="baseAmount" type="number" min="0.1" max="10000" step="0.1" value="${esc(existing?.baseAmount ?? "")}" placeholder="e.g. 250" />
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="button" class="button ghost" data-close-modal>Cancel</button>
+          <button type="submit" class="button primary">${existing ? "Save Changes" : "Save Custom Food"}</button>
+        </div>
+      </form>
+    </section>
+  </div>`;
+}
+
 // ---------------- MODAL SHEET (MEASUREMENT / TRAINING) ----------------
 function modal(kind, editId = null) {
   if (kind === "exercise_picker") return exercisePickerModalHtml();
   if (kind === "muscle_mapping") return muscleMappingModalHtml(editingExerciseMusclesIndex);
   if (kind === "custom_exercises_manager") return customExercisesManagerModalHtml();
   if (kind === "custom_exercise_form") return customExerciseFormModalHtml(editingCustomExerciseId);
+  if (kind === "custom_foods_manager") return customFoodsManagerModalHtml();
+  if (kind === "custom_food_form") return customFoodFormModalHtml(editingCustomFoodId);
   if (kind === "recovery_config") return recoveryConfigModalHtml();
   if (kind === "plate_calculator") return plateCalculatorModalHtml(activePlateExerciseIndex);
 
@@ -2541,14 +2886,27 @@ function modal(kind, editId = null) {
       <button type="button" class="modal-close" data-close-modal aria-label="Close">×</button>
       <p class="eyebrow">${existing ? "EDIT RECORD" : "NEW RECORD"}</p>
       <h2 id="modal-title">Body measurement</h2>
-      <form id="modal-form" data-kind="measurement" data-edit-id="${editId || ""}">
+      <form id="modal-form" data-kind="measurement" data-edit-id="${esc(editId || "")}" novalidate>
+        <p id="err-measure-form" class="danger" role="alert" style="font-size:12px; margin:0 0 8px;" hidden></p>
         <div class="two">
-          <label>Date <input required name="date" type="date" value="${existing?.date || activeDate}" /></label>
-          <label>Weight (kg) <input name="weight" type="number" min="20" max="400" step="0.1" value="${existing?.weight || ""}" /></label>
+          <label>Date
+            <input required name="date" type="date" value="${esc(existing?.date || activeDate)}" aria-describedby="err-measure-date" />
+            <span id="err-measure-date" class="danger" style="display:block; font-size:11px; margin-top:3px;" hidden></span>
+          </label>
+          <label>Weight (kg)
+            <input name="weight" type="number" min="20" max="400" step="0.1" value="${esc(existing?.weight ?? "")}" aria-describedby="err-measure-weight" />
+            <span id="err-measure-weight" class="danger" style="display:block; font-size:11px; margin-top:3px;" hidden></span>
+          </label>
         </div>
         <div class="two">
-          <label>Lower Waist (cm) <input name="waist" type="number" min="20" max="250" step="0.1" value="${existing?.waist || ""}" /></label>
-          <label>Upper Abdomen (cm) <input name="upperAbdomen" type="number" min="20" max="250" step="0.1" value="${existing?.upperAbdomen || ""}" /></label>
+          <label>Lower Waist (cm)
+            <input name="waist" type="number" min="0" max="250" step="0.1" value="${esc(existing?.waist ?? "")}" aria-describedby="err-measure-waist" />
+            <span id="err-measure-waist" class="danger" style="display:block; font-size:11px; margin-top:3px;" hidden></span>
+          </label>
+          <label>Upper Abdomen (cm)
+            <input name="upperAbdomen" type="number" min="0" max="250" step="0.1" value="${esc(existing?.upperAbdomen ?? "")}" aria-describedby="err-measure-upperAbdomen" />
+            <span id="err-measure-upperAbdomen" class="danger" style="display:block; font-size:11px; margin-top:3px;" hidden></span>
+          </label>
         </div>
         <button type="submit" class="button primary">${existing ? "Update record" : "Save record"}</button>
       </form>
@@ -2573,11 +2931,19 @@ function layout() {
   const isInitialBoot = !shouldPreserveBottomNav(rootApp);
   const isViewChange = previousRenderedView !== null && previousRenderedView !== activeView;
 
-  // Lifecycle Coordination (Sub-step 1.4.3):
-  // 1. Immediately destroy 3D viewer before DOM replacement when leaving workouts or switching to 2D
-  if (active3DViewer && (activeView !== "workouts" || anatomyDisplayMode !== "3d")) {
-    active3DViewer.destroy();
-    active3DViewer = null;
+  // Lifecycle Coordination (Sub-step 1.4.3 / 3.2):
+  // 1. Invalidate any in-flight 3D mount and immediately destroy active 3D viewer when leaving workouts or switching to 2D
+  if (activeView !== "workouts" || anatomyDisplayMode !== "3d") {
+    viewerMountGeneration++;
+    const existingMountEl = typeof document !== "undefined" ? document.getElementById("anatomy-3d-mount") : null;
+    if (existingMountEl && typeof existingMountEl.__a3d_pendingDestroy === "function") {
+      try { existingMountEl.__a3d_pendingDestroy(); } catch (_) {}
+    }
+    if (active3DViewer) {
+      active3DViewer.destroy();
+      active3DViewer = null;
+      clearSharedAnatomyCache();
+    }
   }
 
   // 2. Dismiss any open modal overlay when navigating between screens
@@ -2676,13 +3042,15 @@ function layout() {
     }
   }
 
-  // Hydrate photo thumbnails asynchronously if on todayView or foodView
+  // Hydrate visible photo thumbnails asynchronously if on todayView or foodView
   if (activeView === "today") {
-    const todayEntries = data.entries.filter((x) => x.date === activeDate && x.photoId);
+    const todayEntries = data.entries
+      .filter((x) => x.date === activeDate && x.photoId)
+      .slice(0, todayFoodVisibleLimit);
     for (const entry of todayEntries) {
       getAttachment(entry.photoId).then((dataUrl) => {
-        const iconWrap = document.querySelector(`#food-icon-${entry.id}`);
-        const img = document.querySelector(`#photo-thumb-${entry.id}`);
+        const iconWrap = document.getElementById(`food-icon-${entry.id}`);
+        const img = document.getElementById(`photo-thumb-${entry.id}`);
         if (dataUrl && img) {
           img.src = dataUrl;
         } else if (iconWrap) {
@@ -2690,7 +3058,7 @@ function layout() {
           iconWrap.textContent = "≈";
         }
       }).catch(() => {
-        const iconWrap = document.querySelector(`#food-icon-${entry.id}`);
+        const iconWrap = document.getElementById(`food-icon-${entry.id}`);
         if (iconWrap) iconWrap.textContent = "≈";
       });
     }
@@ -2719,6 +3087,7 @@ function layout() {
           active3DViewer.destroy();
           active3DViewer = null;
         }
+        const mountToken = ++viewerMountGeneration;
         const sessionsOnActiveDate = data.workouts.filter((w) => w.date === activeDate);
         const heatmapData = calculateDailyHeatmap(sessionsOnActiveDate, DEFAULT_HEATMAP_THRESHOLDS, heatmapFilterMode);
 
@@ -2737,6 +3106,12 @@ function layout() {
             }
           }
         }).then((viewer) => {
+          if (mountToken !== viewerMountGeneration || activeView !== "workouts" || anatomyDisplayMode !== "3d") {
+            if (viewer && typeof viewer.destroy === "function") {
+              viewer.destroy();
+            }
+            return;
+          }
           if (viewer && viewer.supported) {
             active3DViewer = viewer;
             consumePendingActivationEvent();
@@ -2756,6 +3131,8 @@ function layout() {
               }, 800);
             }
           }
+        }).catch((err) => {
+          console.warn("3D viewer initialization error:", err);
         });
       } else {
         // Viewer already alive & canvas mounted: update state in place without teardown
@@ -2765,14 +3142,174 @@ function layout() {
         consumePendingActivationEvent();
       }
     }
-  } else if (active3DViewer) {
-    // Cleanly destroy viewer when navigating away from workouts or switching to 2D
-    active3DViewer.destroy();
-    active3DViewer = null;
+  } else {
+    viewerMountGeneration++;
+    if (active3DViewer) {
+      // Cleanly destroy viewer when navigating away from workouts or switching to 2D
+      active3DViewer.destroy();
+      active3DViewer = null;
+    }
   }
 }
 
-export function closeModal() {
+let lastFocusedBeforeModal = null;
+
+function getModalFocusableElements(modalEl) {
+  if (!modalEl) return [];
+  const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(modalEl.querySelectorAll(selector)).filter((el) => {
+    if (el.hidden) return false;
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    }
+    return true;
+  });
+}
+
+export function showToast(message, type = "info", { durationMs = 4500 } = {}) {
+  const isMockAlert = typeof globalThis.alert === "function" && !String(globalThis.alert).includes("[native code]");
+  if (type === "error" && (typeof document === "undefined" || isMockAlert) && typeof globalThis.alert === "function") {
+    globalThis.alert(String(message || ""));
+  }
+  if (typeof document === "undefined" || !document.body) {
+    return null;
+  }
+  let region = document.getElementById("toast-region");
+  if (!region) {
+    region = document.createElement("div");
+    region.id = "toast-region";
+    region.className = "toast-region";
+    region.setAttribute("aria-live", "polite");
+    document.body.appendChild(region);
+  }
+  const toast = document.createElement("div");
+  const safeType = type === "error" || type === "success" ? type : "info";
+  toast.className = `toast toast-${safeType}`;
+  toast.setAttribute("role", safeType === "error" ? "alert" : "status");
+
+  const msgSpan = document.createElement("span");
+  msgSpan.textContent = String(message || "");
+  toast.appendChild(msgSpan);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-close";
+  closeBtn.setAttribute("aria-label", "Dismiss notification");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", () => toast.remove());
+  toast.appendChild(closeBtn);
+
+  region.appendChild(toast);
+  if (durationMs > 0 && typeof setTimeout === "function") {
+    setTimeout(() => {
+      if (toast.parentNode) toast.remove();
+    }, durationMs);
+  }
+  return toast;
+}
+
+export function showConfirmDialog({
+  title = "Confirm action",
+  message = "",
+  confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
+  danger = false
+} = {}) {
+  if (typeof document === "undefined" || !document.body) {
+    return Promise.resolve(false);
+  }
+  const existingConfirm = document.getElementById("confirm-dialog-backdrop");
+  if (existingConfirm) existingConfirm.remove();
+
+  const prevFocused = document.activeElement;
+  const rootApp = document.querySelector("#app");
+  const prevAriaHidden = rootApp ? rootApp.getAttribute("aria-hidden") : null;
+  if (rootApp) rootApp.setAttribute("aria-hidden", "true");
+
+  const backdrop = document.createElement("div");
+  backdrop.id = "confirm-dialog-backdrop";
+  backdrop.className = "modal-backdrop confirm-backdrop";
+  backdrop.style.zIndex = "220";
+  backdrop.innerHTML = `
+    <section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-desc">
+      <button type="button" class="modal-close" id="btn-confirm-close" aria-label="Cancel">×</button>
+      <p class="eyebrow">CONFIRMATION</p>
+      <h2 id="confirm-dialog-title">${esc(title)}</h2>
+      <p id="confirm-dialog-desc" style="font-size:14px; line-height:1.5; margin:8px 0 16px;">${esc(message)}</p>
+      <div class="form-actions">
+        <button type="button" class="button ghost" id="btn-confirm-cancel">${esc(cancelLabel)}</button>
+        <button type="button" class="button ${danger ? "danger-button" : "primary"}" id="btn-confirm-accept">${esc(confirmLabel)}</button>
+      </div>
+    </section>
+  `;
+  document.body.appendChild(backdrop);
+
+  const cancelBtn = backdrop.querySelector("#btn-confirm-cancel");
+  const acceptBtn = backdrop.querySelector("#btn-confirm-accept");
+  const closeBtn = backdrop.querySelector("#btn-confirm-close");
+  cancelBtn?.focus();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKeyDown, true);
+      backdrop.remove();
+      if (rootApp) {
+        if (document.querySelector(".modal-backdrop")) {
+          rootApp.setAttribute("aria-hidden", "true");
+        } else if (prevAriaHidden === null) {
+          rootApp.removeAttribute("aria-hidden");
+        } else {
+          rootApp.setAttribute("aria-hidden", prevAriaHidden);
+        }
+      }
+      if (prevFocused && document.contains(prevFocused) && typeof prevFocused.focus === "function") {
+        prevFocused.focus();
+      }
+      resolve(Boolean(result));
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key === "Escape" || ev.key === "Esc") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finish(false);
+        return;
+      }
+      if (ev.key === "Tab") {
+        const focusables = getModalFocusableElements(backdrop.querySelector(".modal"));
+        if (!focusables.length) {
+          ev.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && (document.activeElement === first || !backdrop.contains(document.activeElement))) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          last.focus();
+        } else if (!ev.shiftKey && (document.activeElement === last || !backdrop.contains(document.activeElement))) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown, true);
+    cancelBtn?.addEventListener("click", () => finish(false));
+    closeBtn?.addEventListener("click", () => finish(false));
+    acceptBtn?.addEventListener("click", () => finish(true));
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) finish(false);
+    });
+  });
+}
+
+export function closeModal({ restoreFocus = true } = {}) {
   if (typeof document === "undefined") return;
   const backdrops = document.querySelectorAll(".modal-backdrop");
   for (const b of backdrops) {
@@ -2782,11 +3319,23 @@ export function closeModal() {
   if (rootApp) {
     rootApp.removeAttribute("aria-hidden");
   }
+  if (restoreFocus && lastFocusedBeforeModal) {
+    const target = lastFocusedBeforeModal;
+    lastFocusedBeforeModal = null;
+    if (document.contains(target) && typeof target.focus === "function") {
+      target.focus();
+    }
+  } else if (restoreFocus) {
+    lastFocusedBeforeModal = null;
+  }
 }
 
 export function openModal(kind, id = null) {
   if (typeof document === "undefined") return;
-  closeModal();
+  if (!document.querySelector(".modal-backdrop") && document.activeElement && document.activeElement !== document.body) {
+    lastFocusedBeforeModal = document.activeElement;
+  }
+  closeModal({ restoreFocus: false });
   const html = modal(kind, id);
   if (!html) return;
   document.body.insertAdjacentHTML("beforeend", html);
@@ -2798,8 +3347,9 @@ export function openModal(kind, id = null) {
   if (rootApp) {
     rootApp.setAttribute("aria-hidden", "true");
   }
-  const focusable = document.querySelector(".modal input, .modal select, .modal textarea, .modal button");
-  focusable?.focus();
+  const modalEl = document.querySelector(".modal-backdrop .modal");
+  const focusables = getModalFocusableElements(modalEl);
+  focusables[0]?.focus();
 }
 
 function download(name, content, type) {
@@ -2929,6 +3479,7 @@ if (typeof document !== "undefined") {
         updateWorkoutDate(nextDate);
       } else {
         activeDate = nextDate;
+        todayFoodVisibleLimit = FOOD_LOG_PAGE_SIZE;
         layout();
       }
       return;
@@ -3203,7 +3754,7 @@ if (typeof document !== "undefined") {
     }
 
     const deleteFood = event.target.closest("[data-delete-food]");
-    if (deleteFood && confirm("Delete this food entry?")) {
+    if (deleteFood && await showConfirmDialog({ title: "Delete food entry", message: "Delete this food entry?", confirmLabel: "Delete", danger: true })) {
       const entryId = deleteFood.dataset.deleteFood;
       const entry = data.entries.find((x) => x.id === entryId);
       const targetPhotoId = entry?.photoId;
@@ -3241,13 +3792,25 @@ if (typeof document !== "undefined") {
     }
 
     const deleteMeasurement = event.target.closest("[data-delete-measurement]");
-    if (deleteMeasurement && confirm("Delete this measurement record?")) {
+    if (deleteMeasurement && await showConfirmDialog({ title: "Delete measurement", message: "Delete this measurement record?", confirmLabel: "Delete", danger: true })) {
       const mId = deleteMeasurement.dataset.deleteMeasurement;
       const res = commitDataUpdate((draft) => {
         draft.measurements = (draft.measurements || []).filter((x) => x.id !== mId);
         return draft;
       }, { actionLabel: "delete measurement record" });
       if (res.success) layout();
+      return;
+    }
+
+    const repeatWorkout = event.target.closest("[data-repeat-workout]");
+    if (repeatWorkout) {
+      const srcWorkout = (data.workouts || []).find((w) => w.id === repeatWorkout.dataset.repeatWorkout);
+      if (!srcWorkout) return;
+      const draft = createRepeatWorkoutDraft(srcWorkout, activeDate, () => `wk_${uid()}`);
+      if (!draft) return;
+      editingWorkoutSession = draft;
+      activeView = "workout_editor";
+      layout();
       return;
     }
 
@@ -3258,7 +3821,7 @@ if (typeof document !== "undefined") {
     }
 
     const deleteWorkout = event.target.closest("[data-delete-workout]");
-    if (deleteWorkout && confirm("Delete this training record?")) {
+    if (deleteWorkout && await showConfirmDialog({ title: "Delete training record", message: "Delete this training record?", confirmLabel: "Delete", danger: true })) {
       const wId = deleteWorkout.dataset.deleteWorkout;
       const res = commitDataUpdate((draft) => {
         draft.workouts = (draft.workouts || []).filter((x) => x.id !== wId);
@@ -3345,7 +3908,8 @@ if (typeof document !== "undefined") {
       const exIdx = Number(suggestProgressionBtn.dataset.suggestProgression);
       if (editingWorkoutSession?.exercises?.[exIdx]) {
         const ex = editingWorkoutSession.exercises[exIdx];
-        const prescription = suggestNextPrescription(data.workouts, ex.name, "linear");
+        const progMode = normalizeProgressionMode(data?.profile?.progressionMode) || "linear";
+        const prescription = suggestNextPrescription(data.workouts, ex.name, progMode);
         if (prescription) {
           if (!Array.isArray(ex.sets)) ex.sets = [];
           ex.sets.push({
@@ -3354,7 +3918,7 @@ if (typeof document !== "undefined") {
             weight: prescription.suggestedWeight,
             effort: "RPE 8"
           });
-          alert(`Target Suggested for ${ex.name}:\n${prescription.suggestedWeight} kg × ${prescription.suggestedReps} reps\n${prescription.reason}`);
+          showToast(`Target Suggested for ${ex.name}: ${prescription.suggestedWeight} kg × ${prescription.suggestedReps} reps (${prescription.reason})`, "info");
           layout();
         }
       }
@@ -3405,7 +3969,7 @@ if (typeof document !== "undefined") {
         const targetWeight = Number(ex.sets?.[0]?.weight) || plateCalcTargetWeight || 60;
         const warmupSets = generateWarmupSets(targetWeight, "standard", 20, 2.5);
         if (warmupSets.length === 0) {
-          alert("Target weight is too close to or below bar weight (20kg) to generate warmup sets.");
+          showToast("Target weight is too close to or below bar weight (20kg) to generate warmup sets.", "error");
         } else {
           const newSets = warmupSets.map((ws) => ({
             id: uid(),
@@ -3460,6 +4024,79 @@ if (typeof document !== "undefined") {
       return;
     }
 
+    const quickLogBtn = event.target.closest("[data-quick-log-food]");
+    if (quickLogBtn) {
+      const srcId = quickLogBtn.dataset.quickLogFood;
+      const sourceEntry = (data.entries || []).find((x) => x.id === srcId);
+      if (!sourceEntry) return;
+      const newEntry = buildQuickLogEntry(sourceEntry, activeDate, uid());
+      if (!newEntry) return;
+      const saveRes = commitDataUpdate((draft) => {
+        draft.entries = [...(draft.entries || []), newEntry];
+        return draft;
+      }, { actionLabel: "quick-log food" });
+      if (saveRes.success) {
+        activeView = "today";
+        layout();
+      }
+      return;
+    }
+
+    const prefillFoodBtn = event.target.closest("[data-prefill-food]");
+    if (prefillFoodBtn) {
+      const srcId = prefillFoodBtn.dataset.prefillFood;
+      const sourceEntry = (data.entries || []).find((x) => x.id === srcId);
+      if (!sourceEntry) return;
+      const nameInput = document.querySelector("#food-name");
+      if (nameInput) nameInput.value = sourceEntry.name || "";
+      const manualRadio = document.querySelector('input[name="entryMode"][value="manual"]');
+      if (manualRadio) {
+        manualRadio.checked = true;
+        manualRadio.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      const setField = (id, val) => {
+        const el = document.querySelector(id);
+        if (el) el.value = val !== undefined && val !== null ? String(val) : "";
+      };
+      setField("#manual-calories", sourceEntry.calories);
+      setField("#manual-protein", sourceEntry.protein);
+      setField("#manual-carbs", sourceEntry.carbs);
+      setField("#manual-fat", sourceEntry.fat);
+      setField("#manual-fibre", sourceEntry.fibre);
+      nameInput?.focus();
+      return;
+    }
+
+    if (event.target.id === "btn-show-add-custom-food") {
+      editingCustomFoodId = null;
+      openModal("custom_food_form");
+      return;
+    }
+
+    const editCfBtn = event.target.closest("[data-edit-cf-id]");
+    if (editCfBtn) {
+      editingCustomFoodId = editCfBtn.dataset.editCfId;
+      openModal("custom_food_form");
+      return;
+    }
+
+    const delCfBtn = event.target.closest("[data-delete-cf-id]");
+    if (delCfBtn) {
+      const cfId = delCfBtn.dataset.deleteCfId;
+      const targetCf = (data.customFoods || []).find((c) => c.id === cfId);
+      if (targetCf && await showConfirmDialog({ title: "Delete custom food", message: `Delete custom food "${targetCf.name}"? Logged meal history will remain unchanged.`, confirmLabel: "Delete", danger: true })) {
+        const saveRes = commitDataUpdate((draft) => {
+          draft.customFoods = (draft.customFoods || []).filter((c) => c.id !== cfId);
+          return draft;
+        }, { actionLabel: "delete custom food" });
+        if (saveRes.success) {
+          const listEl = document.querySelector("#custom-foods-list");
+          if (listEl) listEl.innerHTML = customFoodsListItemsHtml(customFoodSearchQuery);
+        }
+      }
+      return;
+    }
+
     const editMusclesBtn = event.target.closest("[data-edit-exercise-muscles]");
     if (editMusclesBtn) {
       editingExerciseMusclesIndex = Number(editMusclesBtn.dataset.editExerciseMuscles);
@@ -3499,7 +4136,7 @@ if (typeof document !== "undefined") {
     }
 
     const deleteCeBtn = event.target.closest("[data-delete-ce-id]");
-    if (deleteCeBtn && confirm("Delete this custom exercise definition? (Existing workout records will not be altered)")) {
+    if (deleteCeBtn && await showConfirmDialog({ title: "Delete custom exercise", message: "Delete this custom exercise definition? (Existing workout records will not be altered)", confirmLabel: "Delete", danger: true })) {
       const ceId = deleteCeBtn.dataset.deleteCeId;
       const res = commitDataUpdate((draft) => {
         draft.customExercises = (draft.customExercises || []).filter((c) => c.id !== ceId);
@@ -3526,11 +4163,11 @@ if (typeof document !== "undefined") {
           }
           const approxMb = (approxBytes / (1024 * 1024)).toFixed(2);
 
-          const confirmed = confirm(
-            `Full Backup contains ${attachmentCount} meal photo(s) (approx. ${approxMb} MB).\n` +
-            `Generating this export may require substantial browser memory.\n\n` +
-            `Continue generating full backup?`
-          );
+          const confirmed = await showConfirmDialog({
+            title: "Large Full Backup Export",
+            message: `Full Backup contains ${attachmentCount} meal photo(s) (approx. ${approxMb} MB). Generating this export may require substantial browser memory. Continue?`,
+            confirmLabel: "Export Backup"
+          });
           if (!confirmed) return;
 
           const fullBackupPayload = {
@@ -3550,7 +4187,7 @@ if (typeof document !== "undefined") {
           document.body.removeChild(link);
           setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
         } catch (err) {
-          alert("Failed to export full backup: " + err.message);
+          showToast("Failed to export full backup: " + err.message, "error");
         }
       } else if (type === "foods") {
         download(`lean-mode-foods-${localDate()}.csv`, csv(data.entries), "text/csv");
@@ -3565,7 +4202,7 @@ if (typeof document !== "undefined") {
     if (event.target.id === "btn-export-corrupt-raw") {
       const raw = getRawStoredData();
       if (raw === null || raw === undefined) {
-        alert("No preserved raw storage data found to export.");
+        showToast("No preserved raw storage data found to export.", "info");
         return;
       }
       download(`lean-mode-raw-recovery-${localDate()}.txt`, String(raw), "text/plain");
@@ -3575,37 +4212,38 @@ if (typeof document !== "undefined") {
     if (event.target.id === "btn-create-snapshot") {
       const res = createRecoverySnapshot(data, "manual");
       if (res.success) {
-        alert(
+        showToast(
           res.skipped
             ? `An up-to-date emergency snapshot already exists (${res.timestamp}).`
-            : `Emergency recovery snapshot saved (${res.timestamp}).`
+            : `Emergency recovery snapshot saved (${res.timestamp}).`,
+          "success"
         );
         layout();
       } else {
-        alert("Snapshot creation failed: " + res.error);
+        showToast("Snapshot creation failed: " + res.error, "error");
       }
       return;
     }
 
     if (event.target.id === "btn-restore-snapshot") {
-      if (!confirm("Restore data from the latest saved emergency snapshot? Meal photos in IndexedDB will not be deleted. Continue?")) {
+      if (!await showConfirmDialog({ title: "Restore emergency snapshot", message: "Restore data from the latest saved emergency snapshot? Meal photos in IndexedDB will not be deleted.", confirmLabel: "Restore" })) {
         return;
       }
       const res = restoreRecoverySnapshot();
       if (res.success) {
         data = res.data;
         lastSaveError = null;
-        alert(`Data restored from snapshot (${res.timestamp}).`);
+        showToast(`Data restored from snapshot (${res.timestamp}).`, "success");
         activeView = "today";
         layout();
       } else {
-        alert("Failed to restore snapshot: " + res.error);
+        showToast("Failed to restore snapshot: " + res.error, "error");
       }
       return;
     }
 
     if (event.target.id === "btn-discard-corrupt-reset") {
-      if (!confirm("Warning: This discards the corrupted localStorage payload and starts fresh. Export Raw Data first if you want a copy. IndexedDB meal photos will NOT be deleted. Continue?")) {
+      if (!await showConfirmDialog({ title: "Discard corrupted data", message: "This discards the corrupted localStorage payload and starts fresh. Export Raw Data first if you want a copy. IndexedDB meal photos will NOT be deleted.", confirmLabel: "Discard & Reset", danger: true })) {
         return;
       }
       const res = discardCorruptedDataAndReset();
@@ -3615,7 +4253,7 @@ if (typeof document !== "undefined") {
         activeView = "today";
         layout();
       } else {
-        alert("Failed to reset storage: " + res.error);
+        showToast("Failed to reset storage: " + res.error, "error");
       }
       return;
     }
@@ -3623,6 +4261,33 @@ if (typeof document !== "undefined") {
     if (event.target.id === "btn-dismiss-save-error") {
       lastSaveError = null;
       updateStorageBannerInPlace();
+      return;
+    }
+
+    if (event.target.id === "btn-dismiss-quota-warning") {
+      dismissedQuotaWarning = true;
+      updateStorageBannerInPlace();
+      return;
+    }
+
+    if (event.target.id === "btn-dismiss-sw-update") {
+      dismissedSwUpdate = true;
+      updateStorageBannerInPlace();
+      return;
+    }
+
+    if (event.target.id === "btn-show-more-foods") {
+      todayFoodVisibleLimit += FOOD_LOG_PAGE_SIZE;
+      layout();
+      return;
+    }
+
+    if (event.target.id === "btn-reload-sw-update") {
+      if (waitingServiceWorker) {
+        waitingServiceWorker.postMessage({ type: "SKIP_WAITING" });
+      } else if (typeof location !== "undefined") {
+        location.reload();
+      }
       return;
     }
 
@@ -3636,6 +4301,18 @@ if (typeof document !== "undefined") {
           if (!diag.isAvailable) {
             resEl.innerHTML = `<p style="color:#ef4444; margin:4px 0;">IndexedDB is unavailable or encountered an error.</p>`;
           } else {
+            const orphanListHtml = diag.orphanedCount > 0
+              ? `<div style="margin:8px 0; padding:8px; background:var(--paper); border:1px solid var(--line); border-radius:8px;">
+                  <strong style="font-size:12px;">Orphaned Attachment IDs (${diag.orphanedCount}):</strong>
+                  <div style="font-size:11px; color:var(--muted); word-break:break-all; margin:4px 0 8px;">${diag.orphanedIds.map((id) => esc(id)).join(", ")}</div>
+                  <button type="button" class="button danger-button small-button" id="btn-cleanup-orphans">Review &amp; Delete ${diag.orphanedCount} Orphaned Photo(s)</button>
+                </div>`
+              : "";
+            const missingListHtml = diag.missingCount > 0
+              ? `<div style="margin:6px 0; font-size:11px; color:#b45309;">
+                  <strong>Missing References (${diag.missingCount}):</strong> ${diag.missingIds.map((id) => esc(id)).join(", ")} (food logs preserved)
+                </div>`
+              : "";
             resEl.innerHTML = `
               <ul style="list-style:none; padding-left:0; margin:6px 0; line-height:1.6;">
                 <li><strong>Total Stored Attachments:</strong> ${diag.totalAttachments}</li>
@@ -3643,12 +4320,181 @@ if (typeof document !== "undefined") {
                 <li><strong>Orphaned (Unreferenced):</strong> ${diag.orphanedCount}</li>
                 <li><strong>Missing References:</strong> ${diag.missingCount}</li>
               </ul>
-              <small style="display:block; margin-top:4px;">(Read-only diagnostics. Stored attachments are never automatically deleted.)</small>
+              ${orphanListHtml}
+              ${missingListHtml}
+              <small style="display:block; margin-top:4px;">(Read-only diagnostics until you explicitly confirm cleanup. Referenced photos and food logs are never altered.)</small>
             `;
           }
         } catch (err) {
           resEl.innerHTML = `<p style="color:#ef4444; margin:4px 0;">Failed to run diagnostics: ${esc(err.message)}</p>`;
         }
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-toggle-goal-override") {
+      const panel = document.querySelector("#goal-override-panel");
+      const btn = document.querySelector("#btn-toggle-goal-override");
+      if (panel && btn) {
+        const nextHidden = !panel.hidden;
+        panel.hidden = nextHidden;
+        btn.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-use-auto-goal") {
+      const formEl = document.querySelector("#profile-form");
+      const modeInput = document.querySelector("#profile-goal-mode");
+      const selEl = document.querySelector("#profile-goal-select");
+      const panel = document.querySelector("#goal-override-panel");
+      const toggleBtn = document.querySelector("#btn-toggle-goal-override");
+      if (modeInput) modeInput.value = "auto";
+      if (formEl) {
+        const fd = new FormData(formEl);
+        const draftProfile = { ...data.profile, ...Object.fromEntries(fd.entries()), goalMode: "auto" };
+        const resolved = resolveProfileGoal(draftProfile);
+        if (selEl) selEl.value = resolved.goal;
+        const lbl = document.querySelector("#goal-status-label");
+        const bdg = document.querySelector("#goal-status-badge");
+        const rsn = document.querySelector("#goal-status-reason");
+        if (lbl) lbl.textContent = resolved.label;
+        if (bdg) bdg.textContent = "Auto-suggested";
+        if (rsn) rsn.textContent = resolved.recommendation.reason;
+        const calBody = document.querySelector("#calorie-info-popover-body");
+        if (calBody) calBody.innerHTML = calorieRecommendationBodyHtml(assessCalorieTargetRecommendation(draftProfile));
+      }
+      if (panel) panel.hidden = true;
+      toggleBtn?.setAttribute("aria-expanded", "false");
+      return;
+    }
+
+    if (event.target.id === "btn-calorie-info") {
+      const popover = document.querySelector("#calorie-info-popover");
+      const btn = document.querySelector("#btn-calorie-info");
+      if (popover && btn) {
+        const nextHidden = !popover.hidden;
+        popover.hidden = nextHidden;
+        btn.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-calorie-info-close") {
+      const popover = document.querySelector("#calorie-info-popover");
+      const btn = document.querySelector("#btn-calorie-info");
+      if (popover) popover.hidden = true;
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-use-suggested-calories") {
+      const suggested = event.target.dataset.suggestedCalories;
+      const inputEl = document.querySelector("#profile-target-calories");
+      if (inputEl && suggested) {
+        inputEl.value = suggested;
+        inputEl.focus();
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-macro-info") {
+      const popover = document.querySelector("#macro-info-popover");
+      const btn = document.querySelector("#btn-macro-info");
+      if (popover && btn) {
+        const nextHidden = !popover.hidden;
+        popover.hidden = nextHidden;
+        btn.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-macro-info-close") {
+      const popover = document.querySelector("#macro-info-popover");
+      const btn = document.querySelector("#btn-macro-info");
+      if (popover) popover.hidden = true;
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+      return;
+    }
+
+    const openCaloriePopover = document.querySelector("#calorie-info-popover");
+    if (openCaloriePopover && !openCaloriePopover.hidden && !openCaloriePopover.contains(event.target) && event.target.id !== "btn-calorie-info") {
+      openCaloriePopover.hidden = true;
+      document.querySelector("#btn-calorie-info")?.setAttribute("aria-expanded", "false");
+    }
+
+    const openMacroPopover = document.querySelector("#macro-info-popover");
+    if (openMacroPopover && !openMacroPopover.hidden && !openMacroPopover.contains(event.target) && event.target.id !== "btn-macro-info") {
+      openMacroPopover.hidden = true;
+      document.querySelector("#btn-macro-info")?.setAttribute("aria-expanded", "false");
+    }
+
+    if (event.target.id === "btn-tdee-info") {
+      const popover = document.querySelector("#tdee-info-popover");
+      const btn = document.querySelector("#btn-tdee-info");
+      if (popover && btn) {
+        const nextHidden = !popover.hidden;
+        popover.hidden = nextHidden;
+        btn.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+      }
+      return;
+    }
+
+    if (event.target.id === "btn-tdee-info-close") {
+      const popover = document.querySelector("#tdee-info-popover");
+      const btn = document.querySelector("#btn-tdee-info");
+      if (popover) popover.hidden = true;
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+      return;
+    }
+
+    const openTdeePopover = document.querySelector("#tdee-info-popover");
+    if (openTdeePopover && !openTdeePopover.hidden && !openTdeePopover.contains(event.target) && event.target.id !== "btn-tdee-info") {
+      openTdeePopover.hidden = true;
+      document.querySelector("#btn-tdee-info")?.setAttribute("aria-expanded", "false");
+    }
+
+    if (event.target.id === "btn-cleanup-orphans") {
+      try {
+        const diag = await getAttachmentDiagnostics(data.entries);
+        if (!diag.isAvailable) {
+          showToast("IndexedDB is unavailable for cleanup.", "error");
+          return;
+        }
+        if (diag.orphanedCount === 0) {
+          showToast("No orphaned photos remain to delete.", "info");
+          document.querySelector("#btn-check-attachments")?.click();
+          return;
+        }
+        const confirmed = await showConfirmDialog({
+          title: "Delete Orphaned Photos",
+          message: `Delete ${diag.orphanedCount} unreferenced photo(s) from IndexedDB? Referenced photos and food log entries will NOT be affected.`,
+          confirmLabel: "Delete Orphans",
+          danger: true
+        });
+        if (!confirmed) return;
+
+        const cleanRes = await cleanupOrphanedAttachments(diag.orphanedIds, () => data.entries);
+        const parts = [`Deleted ${cleanRes.deletedIds.length} orphaned photo(s).`];
+        if (cleanRes.skippedReferencedIds.length > 0) {
+          parts.push(`Skipped ${cleanRes.skippedReferencedIds.length} newly referenced photo(s).`);
+        }
+        if (cleanRes.failedIds.length > 0) {
+          parts.push(`Failed to delete ${cleanRes.failedIds.length} photo(s).`);
+        }
+        showToast(parts.join(" "), cleanRes.failedIds.length > 0 ? "error" : "success");
+        document.querySelector("#btn-check-attachments")?.click();
+      } catch (err) {
+        showToast("Orphan cleanup failed: " + err.message, "error");
       }
       return;
     }
@@ -3668,7 +4514,7 @@ if (typeof document !== "undefined") {
       return;
     }
 
-    if (event.target.closest("[data-reset]") && confirm("This permanently removes all local LEAN MODE data. Existing meal photos in IndexedDB will NOT be deleted. Continue?")) {
+    if (event.target.closest("[data-reset]") && await showConfirmDialog({ title: "Reset all local data", message: "This permanently removes all local LEAN MODE data. Existing meal photos in IndexedDB will NOT be deleted.", confirmLabel: "Reset Device", danger: true })) {
       const st = getStorageStatus();
       if (!st.isCorrupted && !st.isUnsupportedFuture) {
         createRecoverySnapshot(data, "pre-reset");
@@ -3688,17 +4534,17 @@ if (typeof document !== "undefined") {
       if (event.target.id === "btn-merge-import") {
         const st = getStorageStatus();
         if (st.isCorrupted || st.isUnsupportedFuture) {
-          alert("Cannot merge while storage is in recovery mode or uses a newer schema. Export Raw Data, Restore a Snapshot, or use Replace All Data instead.");
+          showToast("Cannot merge while storage is in recovery mode or uses a newer schema. Export Raw Data, Restore a Snapshot, or use Replace All Data instead.", "error");
           return;
         }
         const reader = new FileReader();
-        reader.onerror = () => alert("Failed to read backup file.");
+        reader.onerror = () => showToast("Failed to read backup file.", "error");
         reader.onload = async () => {
           try {
             const parsed = JSON.parse(reader.result);
             const validation = validateBackup(parsed);
             if (!validation.valid) {
-              alert("Backup validation failed: " + validation.error);
+              showToast("Backup validation failed: " + validation.error, "error");
               return;
             }
 
@@ -3709,7 +4555,7 @@ if (typeof document !== "undefined") {
             if (parsed.attachments && typeof parsed.attachments === "object") {
               const attachRes = await importAttachments(parsed.attachments);
               if (!attachRes.success) {
-                alert("Attachment import aborted: " + attachRes.error);
+                showToast("Attachment import aborted: " + attachRes.error, "error");
                 return;
               }
             }
@@ -3717,12 +4563,12 @@ if (typeof document !== "undefined") {
             // 3. Atomic structured data merge & persistence
             const res = commitDataUpdate((draft) => mergeData(draft, parsed), { actionLabel: "merge imported backup" });
             if (res.success) {
-              alert("Backup merged successfully without duplicates.");
+              showToast("Backup merged successfully without duplicates.", "success");
               activeView = "today";
               layout();
             }
           } catch (e) {
-            alert("Invalid backup file: " + e.message);
+            showToast("Invalid backup file: " + e.message, "error");
           }
         };
         reader.readAsText(fileInput.files[0]);
@@ -3731,16 +4577,16 @@ if (typeof document !== "undefined") {
 
       if (event.target.id === "btn-replace-import") {
         const reader = new FileReader();
-        reader.onerror = () => alert("Failed to read backup file.");
+        reader.onerror = () => showToast("Failed to read backup file.", "error");
         reader.onload = async () => {
           try {
             const parsed = JSON.parse(reader.result);
             const validation = validateBackup(parsed);
             if (!validation.valid) {
-              alert("Backup validation failed: " + validation.error);
+              showToast("Backup validation failed: " + validation.error, "error");
               return;
             }
-            if (!confirm("Warning: This will REPLACE all current records with the validated backup file. Existing data will be overwritten (IndexedDB meal photos are preserved). Proceed?")) return;
+            if (!await showConfirmDialog({ title: "Replace all local data", message: "This will REPLACE all current records with the validated backup file. Existing data will be overwritten (IndexedDB meal photos are preserved).", confirmLabel: "Replace Data", danger: true })) return;
 
             // 1. Pre-replace snapshot when current storage is valid
             const st = getStorageStatus();
@@ -3752,7 +4598,7 @@ if (typeof document !== "undefined") {
             if (parsed.attachments && typeof parsed.attachments === "object") {
               const attachRes = await importAttachments(parsed.attachments);
               if (!attachRes.success) {
-                alert("Attachment import aborted: " + attachRes.error);
+                showToast("Attachment import aborted: " + attachRes.error, "error");
                 return;
               }
             }
@@ -3762,12 +4608,12 @@ if (typeof document !== "undefined") {
             const res = commitDataUpdate(replacedCandidate, { force: true, actionLabel: "replace data with backup" });
             if (res.success) {
               clearQuarantinedData();
-              alert("Backup restored successfully.");
+              showToast("Backup restored successfully.", "success");
               activeView = "today";
               layout();
             }
           } catch (e) {
-            alert("Invalid backup file: " + e.message);
+            showToast("Invalid backup file: " + e.message, "error");
           }
         };
         reader.readAsText(fileInput.files[0]);
@@ -3779,16 +4625,21 @@ if (typeof document !== "undefined") {
     const csvFileInput = document.querySelector("#import-csv-file");
     if (event.target.id === "btn-import-csv") {
       if (!csvFileInput || !csvFileInput.files || !csvFileInput.files[0]) {
-        alert("Please choose a CSV file first.");
+        showToast("Please choose a CSV file first.", "error");
         return;
       }
       const reader = new FileReader();
-      reader.onerror = () => alert("Failed to read CSV file.");
+      reader.onerror = () => showToast("Failed to read CSV file.", "error");
       reader.onload = () => {
         try {
           const result = importWorkoutCSV(reader.result, data.customExercises);
           if (result.workouts.length === 0) {
-            alert("No valid workout sessions could be found or imported from this CSV.");
+            showToast("No valid workout sessions could be found or imported from this CSV.", "error");
+            return;
+          }
+          const { uniqueWorkouts, skippedDuplicates } = deduplicateImportedWorkouts(result.workouts, data.workouts || []);
+          if (uniqueWorkouts.length === 0) {
+            showToast(`All ${result.workouts.length} workout session(s) in this CSV already exist. No duplicate sessions were imported.`, "info");
             return;
           }
           const st = getStorageStatus();
@@ -3796,19 +4647,20 @@ if (typeof document !== "undefined") {
             createRecoverySnapshot(data, "pre-csv-import");
           }
           const res = commitDataUpdate((draft) => {
-            draft.workouts = [...(draft.workouts || []), ...result.workouts];
+            draft.workouts = [...(draft.workouts || []), ...uniqueWorkouts];
             if (result.customExercises && result.customExercises.length > 0) {
               draft.customExercises = [...(draft.customExercises || []), ...result.customExercises];
             }
             return draft;
           }, { actionLabel: "import CSV workouts" });
           if (res.success) {
-            alert(`Successfully imported ${result.workouts.length} workout sessions and ${result.customExercises.length} custom exercises!`);
+            const skippedNote = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate session(s) skipped)` : "";
+            showToast(`Successfully imported ${uniqueWorkouts.length} workout sessions and ${result.customExercises.length} custom exercises!${skippedNote}`, "success");
             activeView = "workouts";
             layout();
           }
         } catch (err) {
-          alert("Failed to import CSV: " + err.message);
+          showToast("Failed to import CSV: " + err.message, "error");
         }
       };
       reader.readAsText(csvFileInput.files[0]);
@@ -3818,6 +4670,60 @@ if (typeof document !== "undefined") {
 
   // Non-destructive targeted update for food estimation input without full DOM re-render
   document.addEventListener("input", (event) => {
+    if (event.target.id === "profile-goal-select") {
+      const modeInput = document.querySelector("#profile-goal-mode");
+      const formEl = document.querySelector("#profile-form");
+      if (modeInput) modeInput.value = "manual";
+      if (formEl) {
+        const fd = new FormData(formEl);
+        const draftProfile = { ...data.profile, ...Object.fromEntries(fd.entries()), goalMode: "manual", goal: event.target.value };
+        const resolved = resolveProfileGoal(draftProfile);
+        const lbl = document.querySelector("#goal-status-label");
+        const bdg = document.querySelector("#goal-status-badge");
+        const rsn = document.querySelector("#goal-status-reason");
+        if (lbl) lbl.textContent = resolved.label;
+        if (bdg) bdg.textContent = "Manually selected";
+        if (rsn) rsn.textContent = `Manual goal override active. Automatic suggestion based on current profile: ${resolved.recommendation.label}.`;
+        const calBody = document.querySelector("#calorie-info-popover-body");
+        if (calBody) calBody.innerHTML = calorieRecommendationBodyHtml(assessCalorieTargetRecommendation(draftProfile));
+      }
+      return;
+    }
+
+    if (event.target.closest("#profile-form") && ["weight", "height", "age", "sex", "activity", "weightTarget"].includes(event.target.name)) {
+      const formEl = document.querySelector("#profile-form");
+      if (formEl) {
+        const fd = new FormData(formEl);
+        const draftProfile = { ...data.profile, ...Object.fromEntries(fd.entries()) };
+        const calBody = document.querySelector("#calorie-info-popover-body");
+        if (calBody) {
+          calBody.innerHTML = calorieRecommendationBodyHtml(assessCalorieTargetRecommendation(draftProfile));
+        }
+        const modeInput = document.querySelector("#profile-goal-mode");
+        if (modeInput && modeInput.value !== "manual") {
+          const resolved = resolveProfileGoal({ ...draftProfile, goalMode: "auto" });
+          const selEl = document.querySelector("#profile-goal-select");
+          const lbl = document.querySelector("#goal-status-label");
+          const bdg = document.querySelector("#goal-status-badge");
+          const rsn = document.querySelector("#goal-status-reason");
+          if (selEl) selEl.value = resolved.goal;
+          if (lbl) lbl.textContent = resolved.label;
+          if (bdg) bdg.textContent = "Auto-suggested";
+          if (rsn) rsn.textContent = resolved.recommendation.reason;
+        }
+      }
+      return;
+    }
+
+    if (event.target.id === "custom-food-search") {
+      customFoodSearchQuery = event.target.value;
+      const listEl = document.querySelector("#custom-foods-list");
+      if (listEl) {
+        listEl.innerHTML = customFoodsListItemsHtml(customFoodSearchQuery);
+      }
+      return;
+    }
+
     if (event.target.id === "food-name") {
       const val = event.target.value;
       const est = estimateFood(val, data.customFoods);
@@ -3879,12 +4785,44 @@ if (typeof document !== "undefined") {
   });
 
   document.addEventListener("change", (event) => {
+    if (event.target.id === "profile-goal-select") {
+      const modeInput = document.querySelector("#profile-goal-mode");
+      const formEl = document.querySelector("#profile-form");
+      if (modeInput) modeInput.value = "manual";
+      if (formEl) {
+        const fd = new FormData(formEl);
+        const draftProfile = { ...data.profile, ...Object.fromEntries(fd.entries()), goalMode: "manual", goal: event.target.value };
+        const resolved = resolveProfileGoal(draftProfile);
+        const lbl = document.querySelector("#goal-status-label");
+        const bdg = document.querySelector("#goal-status-badge");
+        const rsn = document.querySelector("#goal-status-reason");
+        if (lbl) lbl.textContent = resolved.label;
+        if (bdg) bdg.textContent = "Manually selected";
+        if (rsn) rsn.textContent = `Manual goal override active. Automatic suggestion based on current profile: ${resolved.recommendation.label}.`;
+        const calBody = document.querySelector("#calorie-info-popover-body");
+        if (calBody) calBody.innerHTML = calorieRecommendationBodyHtml(assessCalorieTargetRecommendation(draftProfile));
+      }
+      return;
+    }
+
+    if (event.target.closest("#profile-form") && ["sex", "activity"].includes(event.target.name)) {
+      const formEl = document.querySelector("#profile-form");
+      const calBody = document.querySelector("#calorie-info-popover-body");
+      if (formEl && calBody) {
+        const fd = new FormData(formEl);
+        const draftProfile = { ...data.profile, ...Object.fromEntries(fd.entries()) };
+        calBody.innerHTML = calorieRecommendationBodyHtml(assessCalorieTargetRecommendation(draftProfile));
+      }
+      return;
+    }
+
     if (event.target.id === "active-date") {
       const nextDate = event.target.value;
       if (canUpdateWorkoutInPlace()) {
         updateWorkoutDate(nextDate);
       } else {
         activeDate = nextDate;
+        todayFoodVisibleLimit = FOOD_LOG_PAGE_SIZE;
         layout();
       }
     }
@@ -3965,6 +4903,7 @@ if (typeof document !== "undefined") {
       "profile-form",
       "workout-editor-form",
       "custom-exercise-form",
+      "custom-food-form",
       "modal-form",
       "recovery-config-form"
     ];
@@ -3982,7 +4921,11 @@ if (typeof document !== "undefined") {
     if (event.target.id === "food-form") {
       event.preventDefault();
       const form = new FormData(event.target);
-      const name = form.get("name")?.trim();
+      const name = String(form.get("name") || "").trim();
+      if (!name) {
+        showToast("Please enter a food name.", "error");
+        return;
+      }
       const mode = form.get("entryMode");
       const existing = data.entries.find((x) => x.id === editId);
 
@@ -3997,18 +4940,45 @@ if (typeof document !== "undefined") {
       let portionAmount = undefined;
       let portionUnit = undefined;
 
+      const parseStrictNutritionField = (rawVal, { label, required = false, max }) => {
+        const str = rawVal === null || rawVal === undefined ? "" : String(rawVal).trim();
+        if (str === "") {
+          if (required) return { ok: false, error: `Please enter ${label} for manual entry.` };
+          return { ok: true, value: 0 };
+        }
+        const normalizedNum = str.replace(/(\d),(\d)/g, "$1.$2");
+        if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalizedNum)) {
+          return { ok: false, error: `${label} must be a valid finite number.` };
+        }
+        const num = Number(normalizedNum);
+        if (!Number.isFinite(num) || num < 0) {
+          return { ok: false, error: `${label} cannot be negative or non-finite.` };
+        }
+        if (max !== undefined && num > max) {
+          return { ok: false, error: `${label} exceeds the maximum allowed per entry (${max}).` };
+        }
+        return { ok: true, value: num };
+      };
+
       const manualCals = form.get("calories");
       let pendingCustomFood = null;
       if (mode === "manual") {
-        if (manualCals === null || manualCals === "") {
-          alert("Please enter calories for manual entry.");
-          return;
-        }
-        entryCalories = Math.max(0, Number(manualCals) || 0);
-        entryProtein = Math.max(0, Number(form.get("protein")) || 0);
-        entryCarbs = Math.max(0, Number(form.get("carbs")) || 0);
-        entryFat = Math.max(0, Number(form.get("fat")) || 0);
-        entryFibre = Math.max(0, Number(form.get("fibre")) || 0);
+        const calsCheck = parseStrictNutritionField(manualCals, { label: "Calories", required: true, max: NUTRITION_LIMITS.calories });
+        if (!calsCheck.ok) { showToast(calsCheck.error, "error"); return; }
+        const protCheck = parseStrictNutritionField(form.get("protein"), { label: "Protein", max: NUTRITION_LIMITS.protein });
+        if (!protCheck.ok) { showToast(protCheck.error, "error"); return; }
+        const carbCheck = parseStrictNutritionField(form.get("carbs"), { label: "Carbs", max: NUTRITION_LIMITS.carbs });
+        if (!carbCheck.ok) { showToast(carbCheck.error, "error"); return; }
+        const fatCheck = parseStrictNutritionField(form.get("fat"), { label: "Fat", max: NUTRITION_LIMITS.fat });
+        if (!fatCheck.ok) { showToast(fatCheck.error, "error"); return; }
+        const fibCheck = parseStrictNutritionField(form.get("fibre"), { label: "Fibre", max: NUTRITION_LIMITS.fibre });
+        if (!fibCheck.ok) { showToast(fibCheck.error, "error"); return; }
+
+        entryCalories = calsCheck.value;
+        entryProtein = protCheck.value;
+        entryCarbs = carbCheck.value;
+        entryFat = fatCheck.value;
+        entryFibre = fibCheck.value;
         source = "manual";
 
         // Stage custom food creation for atomic persistence inside commitDataUpdate
@@ -4029,7 +4999,7 @@ if (typeof document !== "undefined") {
       } else {
         const estimate = estimateFood(name, data.customFoods);
         if (!estimate) {
-          alert("Could not estimate this food name. Please switch to 'Manual / Custom' to enter nutrition values.");
+          showToast("Could not estimate this food name. Please switch to 'Manual / Custom' to enter nutrition values.", "error");
           return;
         }
         portionAmount = undefined;
@@ -4057,7 +5027,7 @@ if (typeof document !== "undefined") {
       // Check storage recovery lock BEFORE committing any IndexedDB attachment
       const preSaveStatus = getStorageStatus();
       if (preSaveStatus.isCorrupted || preSaveStatus.isUnsupportedFuture) {
-        alert("Storage is currently locked in recovery mode. Please resolve the recovery banner before saving entries.");
+        showToast("Storage is currently locked in recovery mode. Please resolve the recovery banner before saving entries.", "error");
         return;
       }
 
@@ -4080,7 +5050,7 @@ if (typeof document !== "undefined") {
           // Do not create a phantom photoId.
           // Keep the food form open with its entered values intact.
           // Clearly inform the user that the photo could not be saved.
-          alert("Failed to save meal photo to local storage. Your food entry was not saved. Please retry or remove the photo.");
+          showToast("Failed to save meal photo to local storage. Your food entry was not saved. Please retry or remove the photo.", "error");
           return;
         }
         if (existing?.photoId && existing.photoId !== newPhotoId) {
@@ -4161,6 +5131,30 @@ if (typeof document !== "undefined") {
       event.preventDefault();
       const form = new FormData(event.target);
       const profileUpdates = Object.fromEntries(form.entries());
+      const normalizedTarget = normalizeWeightTarget(profileUpdates.weightTarget);
+      if (normalizedTarget === null) {
+        showToast("Target Weight must be between 20 and 400 kg (or leave blank).", "error");
+        return;
+      }
+      profileUpdates.weightTarget = normalizedTarget;
+      const normalizedLevel = normalizeTraineeLevel(profileUpdates.traineeLevel);
+      if (normalizedLevel === null) {
+        showToast("Invalid training level selected.", "error");
+        return;
+      }
+      const normalizedProg = normalizeProgressionMode(profileUpdates.progressionMode);
+      if (normalizedProg === null) {
+        showToast("Invalid progression mode selected.", "error");
+        return;
+      }
+      profileUpdates.traineeLevel = normalizedLevel;
+      profileUpdates.progressionMode = normalizedProg;
+      profileUpdates.goalMode = profileUpdates.goalMode === "manual" ? "manual" : "auto";
+      if (profileUpdates.goalMode === "auto") {
+        profileUpdates.goal = recommendGoalFromProfile({ ...data.profile, ...profileUpdates }).goal;
+      } else if (!["maintain", "cut", "gain"].includes(profileUpdates.goal)) {
+        profileUpdates.goal = "maintain";
+      }
       const res = commitDataUpdate((draft) => {
         draft.profile = { ...draft.profile, ...profileUpdates };
         return draft;
@@ -4177,17 +5171,17 @@ if (typeof document !== "undefined") {
       const workoutDate = form.get("date");
 
       if (!workoutDate) {
-        alert("Workout date is required.");
+        showToast("Workout date is required.", "error");
         return;
       }
       if (workoutDate > localDate()) {
-        alert("Workout date cannot be in the future.");
+        showToast("Workout date cannot be in the future.", "error");
         return;
       }
 
       const title = (form.get("title") || "").trim();
       if (!title) {
-        alert("Session title is required.");
+        showToast("Session title is required.", "error");
         return;
       }
 
@@ -4283,13 +5277,43 @@ if (typeof document !== "undefined") {
       return;
     }
 
+    if (event.target.id === "custom-food-form") {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const values = Object.fromEntries(form.entries());
+      const cfId = event.target.dataset.editCfId || null;
+      const validation = validateAndNormalizeCustomFoodInput(values, data.customFoods || [], cfId);
+      if (!validation.valid) {
+        showToast(validation.error, "error");
+        return;
+      }
+      const saveRes = commitDataUpdate((draft) => {
+        if (!Array.isArray(draft.customFoods)) draft.customFoods = [];
+        if (cfId) {
+          draft.customFoods = draft.customFoods.map((cf) =>
+            cf.id === cfId ? { ...cf, ...validation.customFood, id: cf.id } : cf
+          );
+        } else {
+          draft.customFoods.push({
+            id: `cf_${uid()}`,
+            ...validation.customFood
+          });
+        }
+        return draft;
+      }, { actionLabel: "save custom food" });
+      if (!saveRes.success) return;
+      closeModal();
+      openModal("custom_foods_manager");
+      return;
+    }
+
     if (event.target.id === "custom-exercise-form") {
       event.preventDefault();
       const form = new FormData(event.target);
       const ceId = event.target.dataset.ceId;
       const name = (form.get("name") || "").trim();
       if (!name) {
-        alert("Exercise name is required.");
+        showToast("Exercise name is required.", "error");
         return;
       }
       const category = form.get("category") || "Other";
@@ -4303,7 +5327,7 @@ if (typeof document !== "undefined") {
       }
 
       if (defaultPrimary.length === 0) {
-        alert("Please select at least one primary muscle for this exercise.");
+        showToast("Please select at least one primary muscle for this exercise.", "error");
         return;
       }
 
@@ -4311,7 +5335,7 @@ if (typeof document !== "undefined") {
         const nameLower = name.toLowerCase();
         const existingCe = (data.customExercises || []).find((c) => (c.name || "").trim().toLowerCase() === nameLower);
         if (existingCe) {
-          alert(`A custom exercise named "${name}" already exists.`);
+          showToast(`A custom exercise named "${name}" already exists.`, "error");
           return;
         }
       }
@@ -4363,10 +5387,49 @@ if (typeof document !== "undefined") {
       const editingId = event.target.dataset.editId;
 
       if (kind === "measurement") {
-        if (!values.weight && !values.waist && !values.upperAbdomen) return;
+        const formEl = event.target;
+        const formErrEl = formEl.querySelector("#err-measure-form");
+        if (formErrEl) {
+          formErrEl.textContent = "";
+          formErrEl.hidden = true;
+        }
+        for (const field of ["date", "weight", "waist", "upperAbdomen"]) {
+          const inputEl = formEl.querySelector(`[name="${field}"]`);
+          const errEl = formEl.querySelector(`#err-measure-${field}`);
+          if (inputEl) inputEl.removeAttribute("aria-invalid");
+          if (errEl) {
+            errEl.textContent = "";
+            errEl.hidden = true;
+          }
+        }
+
+        const validation = validateMeasurementInput(values);
+        if (!validation.valid) {
+          if (validation.errors.form && formErrEl) {
+            formErrEl.textContent = validation.errors.form;
+            formErrEl.hidden = false;
+          }
+          let firstInvalidInput = null;
+          for (const field of ["date", "weight", "waist", "upperAbdomen"]) {
+            if (!validation.errors[field]) continue;
+            const inputEl = formEl.querySelector(`[name="${field}"]`);
+            const errEl = formEl.querySelector(`#err-measure-${field}`);
+            if (inputEl) {
+              inputEl.setAttribute("aria-invalid", "true");
+              if (!firstInvalidInput) firstInvalidInput = inputEl;
+            }
+            if (errEl) {
+              errEl.textContent = validation.errors[field];
+              errEl.hidden = false;
+            }
+          }
+          if (firstInvalidInput) firstInvalidInput.focus();
+          return;
+        }
+
         const record = normalizeMeasurement({
           id: editingId || uid(),
-          ...values
+          ...validation.sanitized
         });
         const saveRes = commitDataUpdate((draft) => {
           draft.measurements = editingId
@@ -4411,31 +5474,127 @@ if (typeof document !== "undefined") {
     }
   });
 
-  // Escape key dismissal for open modal dialogs
+  // Keyboard accessibility: Escape dismissal, modal Tab focus trap, and Enter/Space on .empty[role="button"]
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" || event.key === "Esc") {
-      const backdrop = document.querySelector(".modal-backdrop");
-      if (backdrop) {
+    const caloriePopover = document.querySelector("#calorie-info-popover");
+    if (caloriePopover && !caloriePopover.hidden && (event.key === "Escape" || event.key === "Esc")) {
+      event.preventDefault();
+      const wasInside = caloriePopover.contains(document.activeElement);
+      caloriePopover.hidden = true;
+      const btn = document.querySelector("#btn-calorie-info");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        if (wasInside) btn.focus();
+      }
+      return;
+    }
+
+    const macroPopover = document.querySelector("#macro-info-popover");
+    if (macroPopover && !macroPopover.hidden && (event.key === "Escape" || event.key === "Esc")) {
+      event.preventDefault();
+      const wasInside = macroPopover.contains(document.activeElement);
+      macroPopover.hidden = true;
+      const btn = document.querySelector("#btn-macro-info");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        if (wasInside) btn.focus();
+      }
+      return;
+    }
+
+    const tdeePopover = document.querySelector("#tdee-info-popover");
+    if (tdeePopover && !tdeePopover.hidden && (event.key === "Escape" || event.key === "Esc")) {
+      event.preventDefault();
+      const wasInside = tdeePopover.contains(document.activeElement);
+      tdeePopover.hidden = true;
+      const btn = document.querySelector("#btn-tdee-info");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        if (wasInside) btn.focus();
+      }
+      return;
+    }
+
+    const backdrop = document.querySelector(".modal-backdrop");
+    if (backdrop && (event.key === "Escape" || event.key === "Esc")) {
+      event.preventDefault();
+      closeModal();
+      return;
+    }
+
+    if (backdrop && event.key === "Tab") {
+      const modalEl = backdrop.querySelector(".modal");
+      const focusables = getModalFocusableElements(modalEl);
+      if (focusables.length === 0) {
         event.preventDefault();
-        closeModal();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !modalEl.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !modalEl.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+
+    if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+      const emptyBtn = event.target?.closest?.('.empty[role="button"][data-action]');
+      if (emptyBtn && event.target === emptyBtn) {
+        event.preventDefault();
+        emptyBtn.click();
       }
     }
   });
 }
 
-// PWA Service Worker Registration
-if ("serviceWorker" in navigator) {
-  if (typeof location !== "undefined" && (location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+// Storage persistence & quota monitoring
+async function refreshStoragePersistenceAndQuota() {
+  if (typeof navigator === "undefined" || !navigator.storage) return;
+  storagePersistenceState = await requestPersistentStorage(navigator.storage);
+  storageQuotaState = await getStorageQuotaStatus(navigator.storage);
+  updateStorageBannerInPlace();
+}
+refreshStoragePersistenceAndQuota();
+
+// PWA Service Worker Registration & Update Detection
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  const skipSw = initialParams?.get("nosw") === "1";
+  if (skipSw) {
     navigator.serviceWorker.getRegistrations().then((regs) => {
       for (const reg of regs) reg.unregister();
-    });
-    if ("caches" in window) {
-      caches.keys().then((keys) => {
-        for (const k of keys) caches.delete(k);
-      });
-    }
+    }).catch(() => {});
   } else {
-    navigator.serviceWorker.register("/sw.js").catch((err) => console.log("SW reg failed", err));
+    let refreshingSw = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (refreshingSw) return;
+      refreshingSw = true;
+      if (typeof location !== "undefined") location.reload();
+    });
+
+    navigator.serviceWorker.register("/sw.js").then((reg) => {
+      if (reg.waiting && navigator.serviceWorker.controller) {
+        waitingServiceWorker = reg.waiting;
+        updateStorageBannerInPlace();
+      }
+      reg.addEventListener("updatefound", () => {
+        const nextWorker = reg.installing;
+        if (!nextWorker) return;
+        nextWorker.addEventListener("statechange", () => {
+          if (nextWorker.state === "installed" && navigator.serviceWorker.controller) {
+            waitingServiceWorker = nextWorker;
+            dismissedSwUpdate = false;
+            updateStorageBannerInPlace();
+          }
+        });
+      });
+    }).catch((err) => console.warn("SW registration skipped or failed:", err));
   }
 }
 

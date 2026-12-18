@@ -6,11 +6,138 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
-// Cached geometry models and metadata to prevent duplicate loads
+// Cached geometry template models, metadata, and shared-resource registry to prevent duplicate loads
 let cachedMuscleModel = null;
 let cachedSkinModel = null;
 let cachedSkullModel = null;
 let cachedMuscleMap = null;
+let inFlightMuscleMapPromise = null;
+const inFlightModelPromises = new Map();
+const sharedGeometries = new Set();
+const sharedTextures = new Set();
+const activeViewerIds = new Set();
+let viewerInstanceCounter = 0;
+
+function collectModelSharedResources(root, geomSet = sharedGeometries, texSet = sharedTextures) {
+  if (!root || typeof root.traverse !== "function") return;
+  const texProps = ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap"];
+  root.traverse((obj) => {
+    if (obj && obj.geometry) {
+      geomSet.add(obj.geometry);
+    }
+    const mats = getMeshMaterials(obj);
+    for (const m of mats) {
+      if (!m) continue;
+      for (const prop of texProps) {
+        if (m[prop]) texSet.add(m[prop]);
+      }
+    }
+  });
+}
+
+function disposeMaterialAndInstanceTextures(mat, protectedTextures = sharedTextures) {
+  if (!mat) return;
+  const texProps = ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap"];
+  for (const prop of texProps) {
+    const tex = mat[prop];
+    if (tex && !protectedTextures.has(tex) && typeof tex.dispose === "function") {
+      tex.dispose();
+    }
+  }
+  if (typeof mat.dispose === "function") {
+    mat.dispose();
+  }
+}
+
+export function getSharedAnatomyAssetState() {
+  return {
+    hasMuscleModel: Boolean(cachedMuscleModel),
+    hasSkinModel: Boolean(cachedSkinModel),
+    hasSkullModel: Boolean(cachedSkullModel),
+    hasMuscleMap: Boolean(cachedMuscleMap),
+    sharedGeometryCount: sharedGeometries.size,
+    sharedTextureCount: sharedTextures.size,
+    activeViewerCount: activeViewerIds.size,
+    inFlightLoads: inFlightModelPromises.size + (inFlightMuscleMapPromise ? 1 : 0)
+  };
+}
+
+/**
+ * Disposes shared template geometries and textures ONLY when no viewer is active
+ * (unless force: true is passed in isolated cleanup).
+ */
+export function clearSharedAnatomyCache({ force = false } = {}) {
+  if (!force && activeViewerIds.size > 0) {
+    return false;
+  }
+  for (const geom of sharedGeometries) {
+    if (geom && typeof geom.dispose === "function") geom.dispose();
+  }
+  for (const tex of sharedTextures) {
+    if (tex && typeof tex.dispose === "function") tex.dispose();
+  }
+  sharedGeometries.clear();
+  sharedTextures.clear();
+  cachedMuscleModel = null;
+  cachedSkinModel = null;
+  cachedSkullModel = null;
+  cachedMuscleMap = null;
+  inFlightMuscleMapPromise = null;
+  inFlightModelPromises.clear();
+  return true;
+}
+
+/**
+ * Pure event-driven / on-demand render loop scheduler.
+ * Avoids spinning continuous RAF frames when the scene is static.
+ */
+export function createRenderScheduler({ renderFrame, shouldContinue } = {}) {
+  let rafId = null;
+  let dirty = false;
+  let destroyed = false;
+
+  const tick = () => {
+    rafId = null;
+    if (destroyed) return;
+
+    const hadDirty = dirty;
+    dirty = false;
+
+    let keepAlive = false;
+    if (hadDirty || (typeof shouldContinue === "function" && shouldContinue())) {
+      const res = typeof renderFrame === "function" ? renderFrame() : false;
+      keepAlive = Boolean(res) || (typeof shouldContinue === "function" && Boolean(shouldContinue()));
+    }
+
+    if (!destroyed && (dirty || keepAlive) && rafId === null && typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(tick);
+    }
+  };
+
+  return {
+    requestRender() {
+      if (destroyed) return;
+      dirty = true;
+      if (rafId === null && typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(tick);
+      }
+    },
+    isScheduled: () => rafId !== null,
+    isDirty: () => dirty,
+    isDestroyed: () => destroyed,
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      dirty = false;
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        }
+        rafId = null;
+      }
+    }
+  };
+}
 
 // Palette definitions matching Stage 2.6
 export const METALLIC_SLATE_COLOR = 0x82888e;       // Mode A neutral sculpted medical slate
@@ -582,7 +709,8 @@ export function isWebGLAvailable() {
  * Initializes the standalone 3D Dual Anatomy Viewer
  */
 export async function createAnatomy3DViewer(container, options = {}) {
-  if (!isWebGLAvailable()) {
+  const checkWebGL = typeof options.isWebGLAvailableFn === "function" ? options.isWebGLAvailableFn : isWebGLAvailable;
+  if (!checkWebGL()) {
     return { supported: false };
   }
 
@@ -591,15 +719,34 @@ export async function createAnatomy3DViewer(container, options = {}) {
     onMuscleSelect = null,
     initialPresentationMode = "full", // "full" (Mode A Default) | "half" (Mode B)
     initialSplitMode = "world",       // "world" (True Sagittal) | "camera" (View-Aligned)
-    inspectedMuscleId = null
+    inspectedMuscleId = null,
+    gltfLoader = null,
+    fetchFn = typeof fetch === "function" ? fetch : null,
+    rendererFactory = null,
+    controlsFactory = null,
+    _allowDetachedForTest = false
   } = options;
+
+  // Cancel any stale pending or active viewer attached to this container before replacing DOM
+  if (typeof container.__a3d_pendingDestroy === "function") {
+    try { container.__a3d_pendingDestroy(); } catch (_) {}
+  }
+  if (container.__a3d_viewer && typeof container.__a3d_viewer.destroy === "function") {
+    try { container.__a3d_viewer.destroy(); } catch (_) {}
+  }
+
+  const instanceId = ++viewerInstanceCounter;
+  container.__a3d_mountId = instanceId;
+  activeViewerIds.add(instanceId);
 
   let presentationMode = initialPresentationMode;
   let splitMode = initialSplitMode;
   let currentInspectedId = inspectedMuscleId;
   let currentHeatmapData = heatmapData;
   let autoRotate = false;
-  let animId = null;
+  let destroyed = false;
+  let modelsReady = false;
+  const abortController = typeof AbortController === "function" ? new AbortController() : null;
 
   // Root wrapper layout
   container.innerHTML = `
@@ -635,8 +782,8 @@ export async function createAnatomy3DViewer(container, options = {}) {
   const canvasBox = container.querySelector("#a3d-canvas-box");
   const loadingEl = container.querySelector("#a3d-loading");
 
-  const width = canvasBox.clientWidth || 360;
-  const height = canvasBox.clientHeight || 460;
+  const width = (canvasBox && canvasBox.clientWidth) || 360;
+  const height = (canvasBox && canvasBox.clientHeight) || 460;
 
   // 1. Scene & Camera
   const scene = new THREE.Scene();
@@ -646,18 +793,30 @@ export async function createAnatomy3DViewer(container, options = {}) {
   camera.position.set(0, 1.05, 2.7);
 
   // 2. Renderer
-  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance", preserveDrawingBuffer: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-  renderer.setSize(width, height);
+  const renderer = typeof rendererFactory === "function"
+    ? rendererFactory({ width, height })
+    : new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance", preserveDrawingBuffer: true });
+  if (typeof renderer.setPixelRatio === "function" && typeof window !== "undefined") {
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  }
+  if (typeof renderer.setSize === "function") {
+    renderer.setSize(width, height);
+  }
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.18;
   renderer.localClippingEnabled = true;
-  canvasBox.appendChild(renderer.domElement);
+  if (canvasBox && renderer.domElement) {
+    canvasBox.appendChild(renderer.domElement);
+  }
 
   // 3. OrbitControls
-  const controls = new OrbitControls(camera, renderer.domElement);
-  controls.target.set(0, 0.92, 0);
+  const controls = typeof controlsFactory === "function"
+    ? controlsFactory(camera, renderer.domElement)
+    : new OrbitControls(camera, renderer.domElement);
+  if (controls.target && typeof controls.target.set === "function") {
+    controls.target.set(0, 0.92, 0);
+  }
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.minDistance = 0.4;
@@ -695,40 +854,66 @@ export async function createAnatomy3DViewer(container, options = {}) {
   pedestal.position.set(0, -0.01, 0);
   scene.add(pedestal);
 
-  // 5. Load Asset Metadata
-  if (!cachedMuscleMap) {
-    try {
-      const resp = await fetch("/assets/models/muscle-model-map.json");
-      if (resp.ok) {
-        cachedMuscleMap = new Map();
-        const json = await resp.json();
-        for (const grp in json) {
-          const list = json[grp];
-          if (Array.isArray(list)) {
-            list.forEach((m) => {
-              cachedMuscleMap.set(m.partId, {
-                group: grp,
-                name: m.name,
-                side: m.side,
-                conceptId: m.conceptId,
-                triangleCount: m.triangleCount
-              });
-            });
-          }
-        }
-      }
-    } catch (e) {
-      console.warn("Could not load muscle-model-map.json:", e);
-      cachedMuscleMap = new Map();
+  let skinModel = null;
+  let skullModel = null;
+  let muscleModel = null;
+  let pointerListenerAttached = false;
+  let resizeListenerAttached = false;
+  let gpuDisposed = false;
+  let controlsChangeHandler = null;
+  let onResizeHandler = null;
+  let onPointerDownHandler = null;
+
+  const isStaleOrDestroyed = () =>
+    destroyed ||
+    container.__a3d_mountId !== instanceId ||
+    (!_allowDetachedForTest && typeof container.isConnected === "boolean" && !container.isConnected);
+
+  function updateCameraSplit() {
+    if (presentationMode === "half" && splitMode === "camera") {
+      const camRight = new THREE.Vector3();
+      camRight.crossVectors(camera.up, camera.getWorldDirection(new THREE.Vector3())).normalize();
+      skinClipPlane.set(camRight, 0.0);
+      muscleClipPlane.set(camRight.clone().negate(), 0.0);
     }
   }
 
-  // 6. Load Models
-  const loader = new GLTFLoader();
+  // On-demand / dirty-flag scheduler (renders ONLY when dirty, autoRotating, or damping)
+  const renderScheduler = createRenderScheduler({
+    renderFrame: () => {
+      if (destroyed || gpuDisposed) return false;
+      if (autoRotate) {
+        if (muscleModel) muscleModel.rotation.y += 0.007;
+        if (skinModel) skinModel.rotation.y += 0.007;
+        if (skullModel) skullModel.rotation.y += 0.007;
+      }
+      const dampingChanged = typeof controls.update === "function" ? Boolean(controls.update()) : false;
+      updateCameraSplit();
+      if (typeof renderer.render === "function") {
+        renderer.render(scene, camera);
+      }
+      return autoRotate || dampingChanged;
+    },
+    shouldContinue: () => !destroyed && !gpuDisposed && autoRotate
+  });
+
+  function requestRender() {
+    if (!isStaleOrDestroyed() && !gpuDisposed) {
+      renderScheduler.requestRender();
+    }
+  }
+
+  controlsChangeHandler = requestRender;
+  if (typeof controls.addEventListener === "function") {
+    controls.addEventListener("change", controlsChangeHandler);
+  }
+
+  // 6. Controllers & Loaders
+  const loader = gltfLoader || new GLTFLoader();
   const muscleMeshes = new Map();
   const meshesByCanonical = new Map();
   const lastSetCounts = new Map();
-  let isInitialSetupComplete = false;
+  const createdMaterials = [pedestal.material];
 
   function getActiveInspectedGroup() {
     if (!currentInspectedId) return null;
@@ -745,6 +930,8 @@ export async function createAnatomy3DViewer(container, options = {}) {
       inspectedMuscleId: currentInspectedId,
       activeInspectedGroup: getActiveInspectedGroup()
     }),
+    onFrame: requestRender,
+    onComplete: requestRender,
     duration: PULSE_DURATION,
     peakTime: PULSE_PEAK_TIME,
     peakColorHex: PEAK_PULSE_COLOR
@@ -753,138 +940,333 @@ export async function createAnatomy3DViewer(container, options = {}) {
   const transitionController = new AnatomyColorTransitionController({
     getMeshes: () => Array.from(muscleMeshes.values()),
     isMeshPulsing: (mesh) => pulseController.isMeshPulsing(mesh),
+    onFrame: requestRender,
+    onComplete: requestRender,
     duration: 300
   });
 
-  let skinModel = null;
-  let skullModel = null;
-  let muscleModel = null;
+  function disposeGpuAndListeners({ clearDom = false } = {}) {
+    if (!gpuDisposed) {
+      gpuDisposed = true;
+      renderScheduler.destroy();
+      transitionController.destroy();
+      pulseController.destroy();
 
-  async function loadModels() {
-    const promises = [];
-
-    // Muscles
-    if (!cachedMuscleModel) {
-      promises.push(
-        new Promise((res) => {
-          loader.load("/assets/models/lean-mode-muscles.glb", (gltf) => {
-            cachedMuscleModel = gltf.scene;
-            res();
-          });
-        })
-      );
-    }
-
-    // Skin
-    if (!cachedSkinModel) {
-      promises.push(
-        new Promise((res) => {
-          loader.load("/assets/models/human-body-surface.glb", (gltf) => {
-            cachedSkinModel = gltf.scene;
-            res();
-          });
-        })
-      );
-    }
-
-    // Skull
-    if (!cachedSkullModel) {
-      promises.push(
-        new Promise((res) => {
-          loader.load("/assets/models/human-skull.glb", (gltf) => {
-            cachedSkullModel = gltf.scene;
-            res();
-          });
-        })
-      );
-    }
-
-    await Promise.all(promises);
-
-    // Instantiate models in scene
-    muscleModel = cachedMuscleModel;
-    skinModel = cachedSkinModel;
-    skullModel = cachedSkullModel;
-
-    // Configure skin
-    skinModel.traverse((child) => {
-      if (child.isMesh) {
-        child.material = new THREE.MeshStandardMaterial({
-          color: SKIN_COLOR,
-          roughness: 0.62,
-          metalness: 0.04,
-          side: THREE.DoubleSide,
-          clippingPlanes: [skinClipPlane],
-          clipShadows: true
-        });
-        child.raycast = () => {}; // Never intercept raycasting
+      if (resizeListenerAttached && onResizeHandler && typeof window !== "undefined") {
+        window.removeEventListener("resize", onResizeHandler);
+        resizeListenerAttached = false;
       }
-    });
-
-    // Configure skull
-    skullModel.traverse((child) => {
-      if (child.isMesh) {
-        child.material = new THREE.MeshStandardMaterial({
-          color: presentationMode === "full" ? BONE_SLATE_COLOR : BONE_COLOR,
-          roughness: 0.46,
-          metalness: 0.15,
-          side: THREE.DoubleSide,
-          clippingPlanes: presentationMode === "full" ? [] : [muscleClipPlane],
-          clipShadows: true
-        });
-        child.raycast = () => {};
+      if (controlsChangeHandler && typeof controls.removeEventListener === "function") {
+        controls.removeEventListener("change", controlsChangeHandler);
       }
-    });
-
-    // Configure muscles
-    muscleModel.traverse((child) => {
-      if (child.isMesh) {
-        const info = cachedMuscleMap?.get(child.name);
-        child.userData = info || {
-          group: "General",
-          name: child.name,
-          side: child.name.endsWith("M") ? "left" : "right",
-          conceptId: "DBCLS 4.0"
-        };
-        child.material = new THREE.MeshStandardMaterial({
-          color: METALLIC_SLATE_COLOR,
-          roughness: 0.42,
-          metalness: 0.18,
-          side: THREE.DoubleSide,
-          clippingPlanes: presentationMode === "full" ? [] : [muscleClipPlane],
-          clipShadows: true
-        });
-        muscleMeshes.set(child.name, child);
+      if (pointerListenerAttached && onPointerDownHandler && renderer.domElement && typeof renderer.domElement.removeEventListener === "function") {
+        renderer.domElement.removeEventListener("pointerdown", onPointerDownHandler);
+        pointerListenerAttached = false;
       }
-    });
-
-    for (const mesh of muscleMeshes.values()) {
-      const g = mesh.userData?.group || "General";
-      const cId = getCanonicalMuscleIdForMesh(mesh.name, g);
-      let list = meshesByCanonical.get(cId);
-      if (!list) {
-        list = [];
-        meshesByCanonical.set(cId, list);
+      if (typeof controls.dispose === "function") {
+        controls.dispose();
       }
-      list.push(mesh);
+      if (pedestal.geometry && typeof pedestal.geometry.dispose === "function") {
+        pedestal.geometry.dispose();
+      }
+      for (const mat of createdMaterials) {
+        disposeMaterialAndInstanceTextures(mat, sharedTextures);
+      }
+      // Dispose any instance-specific non-shared geometry or extra scene children
+      scene.traverse((obj) => {
+        if (obj !== pedestal && obj.geometry && !sharedGeometries.has(obj.geometry) && typeof obj.geometry.dispose === "function") {
+          obj.geometry.dispose();
+        }
+      });
+      scene.clear();
+      muscleMeshes.clear();
+      meshesByCanonical.clear();
+      skinModel = null;
+      skullModel = null;
+      muscleModel = null;
+
+      if (typeof renderer.dispose === "function") {
+        renderer.dispose();
+      }
     }
-
-    for (const cId of meshesByCanonical.keys()) {
-      lastSetCounts.set(cId, getSetsFromHeatmap(currentHeatmapData, cId));
+    if (clearDom && container.__a3d_mountId === instanceId) {
+      container.innerHTML = "";
     }
-
-    skinModel.visible = (presentationMode === "half");
-    scene.add(skinModel);
-    scene.add(skullModel);
-    scene.add(muscleModel);
-
-    recolorMuscles({ immediate: true });
-    isInitialSetupComplete = true;
-    if (loadingEl) loadingEl.style.display = "none";
   }
+
+  function destroyViewer({ clearDom = true } = {}) {
+    if (destroyed) return;
+    destroyed = true;
+    activeViewerIds.delete(instanceId);
+    if (abortController && !abortController.signal.aborted) {
+      try { abortController.abort(); } catch (_) {}
+    }
+    disposeGpuAndListeners({ clearDom });
+    if (container.__a3d_pendingDestroy) {
+      try { delete container.__a3d_pendingDestroy; } catch (_) {}
+    }
+    if (container.__a3d_viewer === viewerController) {
+      try { delete container.__a3d_viewer; } catch (_) {}
+    }
+  }
+
+  container.__a3d_pendingDestroy = () => destroyViewer({ clearDom: true });
+
+  // Deduplicated Asset Metadata Load (clears inFlight promise on failure so next attempt retries)
+  async function loadMuscleMapOnce() {
+    if (cachedMuscleMap) return cachedMuscleMap;
+    if (!fetchFn) return null;
+    if (!inFlightMuscleMapPromise) {
+      inFlightMuscleMapPromise = (async () => {
+        try {
+          const resp = await fetchFn("/assets/models/muscle-model-map.json");
+          if (resp && resp.ok) {
+            const nextMap = new Map();
+            const json = await resp.json();
+            for (const grp in json) {
+              const list = json[grp];
+              if (Array.isArray(list)) {
+                list.forEach((m) => {
+                  nextMap.set(m.partId, {
+                    group: grp,
+                    name: m.name,
+                    side: m.side,
+                    conceptId: m.conceptId,
+                    triangleCount: m.triangleCount
+                  });
+                });
+              }
+            }
+            cachedMuscleMap = nextMap;
+            return cachedMuscleMap;
+          }
+        } catch (e) {
+          console.warn("Could not load muscle-model-map.json:", e);
+        }
+        return null;
+      })().finally(() => {
+        inFlightMuscleMapPromise = null;
+      });
+    }
+    return inFlightMuscleMapPromise;
+  }
+
+  function loadModelOnce(url, getCached, setCached) {
+    const existing = getCached();
+    if (existing) return Promise.resolve(existing);
+    if (inFlightModelPromises.has(url)) {
+      return inFlightModelPromises.get(url);
+    }
+    const p = new Promise((resolveModel, rejectModel) => {
+      try {
+        loader.load(
+          url,
+          (gltf) => {
+            if (!gltf || !gltf.scene) {
+              rejectModel(new Error(`Invalid GLTF payload for ${url}`));
+              return;
+            }
+            collectModelSharedResources(gltf.scene);
+            setCached(gltf.scene);
+            resolveModel(gltf.scene);
+          },
+          undefined,
+          (err) => {
+            rejectModel(err || new Error(`Failed to load GLTF model: ${url}`));
+          }
+        );
+      } catch (err) {
+        rejectModel(err);
+      }
+    }).finally(() => {
+      inFlightModelPromises.delete(url);
+    });
+    inFlightModelPromises.set(url, p);
+    return p;
+  }
+
+  // Forward declarations cleanly bound after models instantiate
+  let viewerController;
+
+  await loadMuscleMapOnce();
+  if (isStaleOrDestroyed()) {
+    destroyViewer({ clearDom: false });
+    return {
+      supported: true,
+      destroyed: true,
+      loaded: false,
+      isDestroyed: () => true,
+      destroy() {},
+      updateState() {},
+      setPresentationMode() {},
+      setCameraView() {},
+      getPresentationMode: () => presentationMode,
+      getCameraSnapshot: () => ({
+        position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+        rotation: { x: camera.rotation.x, y: camera.rotation.y, z: camera.rotation.z },
+        zoom: camera.zoom
+      }),
+      triggerActivationPulse() {},
+      getLastTriggeredPulse: () => null
+    };
+  }
+
+  let loadError = null;
+  try {
+    await Promise.all([
+      loadModelOnce("/assets/models/lean-mode-muscles.glb", () => cachedMuscleModel, (s) => { cachedMuscleModel = s; }),
+      loadModelOnce("/assets/models/human-body-surface.glb", () => cachedSkinModel, (s) => { cachedSkinModel = s; }),
+      loadModelOnce("/assets/models/human-skull.glb", () => cachedSkullModel, (s) => { cachedSkullModel = s; })
+    ]);
+  } catch (err) {
+    loadError = err;
+    console.warn("3D GLTF model loading failed:", err);
+  }
+
+  if (isStaleOrDestroyed()) {
+    destroyViewer({ clearDom: false });
+    return {
+      supported: true,
+      destroyed: true,
+      loaded: false,
+      isDestroyed: () => true,
+      destroy() {},
+      updateState() {},
+      setPresentationMode() {},
+      setCameraView() {},
+      getPresentationMode: () => presentationMode,
+      getCameraSnapshot: () => ({
+        position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+        rotation: { x: camera.rotation.x, y: camera.rotation.y, z: camera.rotation.z },
+        zoom: camera.zoom
+      }),
+      triggerActivationPulse() {},
+      getLastTriggeredPulse: () => null
+    };
+  }
+
+  if (loadError || !cachedMuscleModel || !cachedSkinModel || !cachedSkullModel) {
+    // Cleanly dispose WebGL resources on failure so zero GPU contexts leak
+    disposeGpuAndListeners({ clearDom: false });
+    if (loadingEl) {
+      loadingEl.innerHTML = `<div style="text-align:center; padding:12px;">
+        <p style="margin:0 0 8px;">3D anatomy models are unavailable offline right now.</p>
+        <button type="button" class="button ghost small-button" data-anatomy-display="2d">Switch to 2D View</button>
+      </div>`;
+      loadingEl.style.display = "flex";
+    }
+    viewerController = {
+      supported: true,
+      loaded: false,
+      failed: true,
+      isDestroyed: () => destroyed,
+      getPresentationMode: () => presentationMode,
+      getCameraSnapshot: () => ({
+        position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+        rotation: { x: camera.rotation.x, y: camera.rotation.y, z: camera.rotation.z },
+        zoom: camera.zoom
+      }),
+      updateState() {},
+      setPresentationMode() {},
+      setCameraView() {},
+      triggerActivationPulse() {},
+      getLastTriggeredPulse: () => null,
+      destroy: () => destroyViewer({ clearDom: true })
+    };
+    try {
+      container.__a3d_viewer = viewerController;
+      delete container.__a3d_pendingDestroy;
+    } catch (_) {}
+    return viewerController;
+  }
+
+  // Instantiate per-viewer clones sharing underlying cached BufferGeometry without cross-viewer mutation
+  muscleModel = typeof cachedMuscleModel.clone === "function" ? cachedMuscleModel.clone(true) : cachedMuscleModel;
+  skinModel = typeof cachedSkinModel.clone === "function" ? cachedSkinModel.clone(true) : cachedSkinModel;
+  skullModel = typeof cachedSkullModel.clone === "function" ? cachedSkullModel.clone(true) : cachedSkullModel;
+
+  // Configure skin
+  skinModel.traverse((child) => {
+    if (child.isMesh) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: SKIN_COLOR,
+        roughness: 0.62,
+        metalness: 0.04,
+        side: THREE.DoubleSide,
+        clippingPlanes: [skinClipPlane],
+        clipShadows: true
+      });
+      createdMaterials.push(mat);
+      child.material = mat;
+      child.raycast = () => {}; // Never intercept raycasting
+    }
+  });
+
+  // Configure skull
+  skullModel.traverse((child) => {
+    if (child.isMesh) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: presentationMode === "full" ? BONE_SLATE_COLOR : BONE_COLOR,
+        roughness: 0.46,
+        metalness: 0.15,
+        side: THREE.DoubleSide,
+        clippingPlanes: presentationMode === "full" ? [] : [muscleClipPlane],
+        clipShadows: true
+      });
+      createdMaterials.push(mat);
+      child.material = mat;
+      child.raycast = () => {};
+    }
+  });
+
+  // Configure muscles
+  muscleModel.traverse((child) => {
+    if (child.isMesh) {
+      const info = cachedMuscleMap?.get(child.name);
+      child.userData = info || {
+        group: "General",
+        name: child.name,
+        side: child.name.endsWith("M") ? "left" : "right",
+        conceptId: "DBCLS 4.0"
+      };
+      const mat = new THREE.MeshStandardMaterial({
+        color: METALLIC_SLATE_COLOR,
+        roughness: 0.42,
+        metalness: 0.18,
+        side: THREE.DoubleSide,
+        clippingPlanes: presentationMode === "full" ? [] : [muscleClipPlane],
+        clipShadows: true
+      });
+      createdMaterials.push(mat);
+      child.material = mat;
+      muscleMeshes.set(child.name, child);
+    }
+  });
+
+  for (const mesh of muscleMeshes.values()) {
+    const g = mesh.userData?.group || "General";
+    const cId = getCanonicalMuscleIdForMesh(mesh.name, g);
+    let list = meshesByCanonical.get(cId);
+    if (!list) {
+      list = [];
+      meshesByCanonical.set(cId, list);
+    }
+    list.push(mesh);
+  }
+
+  for (const cId of meshesByCanonical.keys()) {
+    lastSetCounts.set(cId, getSetsFromHeatmap(currentHeatmapData, cId));
+  }
+
+  skinModel.visible = (presentationMode === "half");
+  scene.add(skinModel);
+  scene.add(skullModel);
+  scene.add(muscleModel);
+  modelsReady = true;
 
   // 7. Shading & Heatmap Coloring Logic
   function recolorMuscles(options = {}) {
+    if (destroyed || !modelsReady) return;
     const { immediate = false, duration = 300 } = options;
     transitionController.transition({
       heatmapData: currentHeatmapData,
@@ -895,7 +1277,9 @@ export async function createAnatomy3DViewer(container, options = {}) {
     });
   }
 
-  await loadModels();
+  recolorMuscles({ immediate: true });
+  if (loadingEl) loadingEl.style.display = "none";
+  requestRender();
 
   // 8. Presentation Mode & Split Control
   function setPresentationMode(mode) {
@@ -951,9 +1335,11 @@ export async function createAnatomy3DViewer(container, options = {}) {
     }
 
     recolorMuscles({ immediate: true });
+    requestRender();
   }
 
   function setSplitMode(mode) {
+    if (destroyed) return;
     splitMode = mode;
     const btnW = container.querySelector("#a3d-btn-split-world");
     const btnC = container.querySelector("#a3d-btn-split-cam");
@@ -964,44 +1350,39 @@ export async function createAnatomy3DViewer(container, options = {}) {
       skinClipPlane.set(new THREE.Vector3(1, 0, 0), 0.0);
       muscleClipPlane.set(new THREE.Vector3(-1, 0, 0), 0.0);
     }
-  }
-
-  function updateCameraSplit() {
-    if (presentationMode === "half" && splitMode === "camera") {
-      const camRight = new THREE.Vector3();
-      camRight.crossVectors(camera.up, camera.getWorldDirection(new THREE.Vector3())).normalize();
-      skinClipPlane.set(camRight, 0.0);
-      muscleClipPlane.set(camRight.clone().negate(), 0.0);
-    }
+    requestRender();
   }
 
   // 9. Camera Controls & Presets
   function setCameraView(view) {
+    if (destroyed) return;
     if (view === "front") {
       camera.position.set(0, 1.05, 2.7);
-      controls.target.set(0, 0.92, 0);
+      if (controls.target && typeof controls.target.set === "function") controls.target.set(0, 0.92, 0);
     } else if (view === "back") {
       camera.position.set(0, 1.05, -2.7);
-      controls.target.set(0, 0.92, 0);
+      if (controls.target && typeof controls.target.set === "function") controls.target.set(0, 0.92, 0);
     } else if (view === "side") {
       camera.position.set(-2.7, 1.05, 0);
-      controls.target.set(0, 0.92, 0);
+      if (controls.target && typeof controls.target.set === "function") controls.target.set(0, 0.92, 0);
     } else if (view === "reset") {
       camera.position.set(0, 1.05, 2.7);
-      controls.target.set(0, 0.92, 0);
+      if (controls.target && typeof controls.target.set === "function") controls.target.set(0, 0.92, 0);
       currentInspectedId = null;
       pulseController.cancel();
       recolorMuscles({ immediate: true });
       if (onMuscleSelect) onMuscleSelect(null);
     }
-    controls.update();
+    if (typeof controls.update === "function") controls.update();
+    requestRender();
   }
 
   // 10. Pointer Raycasting for Muscle Selection
   const raycaster = new THREE.Raycaster();
   const mouse = new THREE.Vector2();
 
-  function onPointerDown(e) {
+  onPointerDownHandler = function onPointerDown(e) {
+    if (destroyed || !renderer.domElement || typeof renderer.domElement.getBoundingClientRect !== "function") return;
     const rect = renderer.domElement.getBoundingClientRect();
     mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -1049,9 +1430,12 @@ export async function createAnatomy3DViewer(container, options = {}) {
     currentInspectedId = null;
     recolorMuscles({ immediate: true });
     if (onMuscleSelect) onMuscleSelect(null);
-  }
+  };
 
-  renderer.domElement.addEventListener("pointerdown", onPointerDown);
+  if (renderer.domElement && typeof renderer.domElement.addEventListener === "function") {
+    renderer.domElement.addEventListener("pointerdown", onPointerDownHandler);
+    pointerListenerAttached = true;
+  }
 
   // Bind UI Buttons
   container.querySelector("#a3d-btn-full")?.addEventListener("click", () => setPresentationMode("full"));
@@ -1068,42 +1452,34 @@ export async function createAnatomy3DViewer(container, options = {}) {
   btnOrbit?.addEventListener("click", () => {
     autoRotate = !autoRotate;
     btnOrbit.classList.toggle("active", autoRotate);
+    if (autoRotate) requestRender();
   });
 
-  // 11. Animation Loop
-  function animate() {
-    animId = requestAnimationFrame(animate);
-
-    if (autoRotate) {
-      if (muscleModel) muscleModel.rotation.y += 0.007;
-      if (skinModel) skinModel.rotation.y += 0.007;
-      if (skullModel) skullModel.rotation.y += 0.007;
-    }
-
-    updateCameraSplit();
-    controls.update();
-    renderer.render(scene, camera);
-  }
-
-  animate();
-
   // Resize handler
-  function onResize() {
-    if (!canvasBox) return;
+  onResizeHandler = function onResize() {
+    if (destroyed || !canvasBox) return;
     const w = canvasBox.clientWidth || 360;
     const h = canvasBox.clientHeight || 460;
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
-    renderer.setSize(w, h);
-  }
+    if (typeof renderer.setSize === "function") {
+      renderer.setSize(w, h);
+    }
+    requestRender();
+  };
 
-  window.addEventListener("resize", onResize);
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", onResizeHandler);
+    resizeListenerAttached = true;
+  }
 
   let lastPulseEvent = null;
 
   // Return public controller interface
-  const viewerController = {
+  viewerController = {
     supported: true,
+    loaded: true,
+    isDestroyed: () => destroyed,
     getCameraSnapshot() {
       return {
         position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
@@ -1113,14 +1489,16 @@ export async function createAnatomy3DViewer(container, options = {}) {
     },
     getPresentationMode: () => presentationMode,
     triggerActivationPulse(canonicalIds) {
-      if (prefersReducedMotion()) return;
+      if (destroyed || prefersReducedMotion()) return;
       if (Array.isArray(canonicalIds) && canonicalIds.length > 0) {
         lastPulseEvent = { timestamp: performance.now(), ids: [...canonicalIds] };
         pulseController.trigger(canonicalIds);
+        requestRender();
       }
     },
     getLastTriggeredPulse: () => (lastPulseEvent ? { timestamp: lastPulseEvent.timestamp, ids: [...lastPulseEvent.ids] } : null),
     updateState({ heatmapData: nextHeatmap, inspectedMuscleId: nextInspectedId, immediate = false, duration = 300, newlyActivatedMuscleIds = null } = {}) {
+      if (destroyed) return;
       const hasNewHeatmap = nextHeatmap !== undefined;
       currentHeatmapData = hasNewHeatmap ? nextHeatmap : currentHeatmapData;
       currentInspectedId = nextInspectedId !== undefined ? nextInspectedId : currentInspectedId;
@@ -1138,23 +1516,15 @@ export async function createAnatomy3DViewer(container, options = {}) {
       } else {
         pulseController.cancel();
       }
+      requestRender();
     },
     setPresentationMode,
     setCameraView,
-    destroy() {
-      if (animId) cancelAnimationFrame(animId);
-      transitionController.destroy();
-      pulseController.destroy();
-      window.removeEventListener("resize", onResize);
-      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
-      controls.dispose();
-      renderer.dispose();
-      try { delete container.__a3d_viewer; } catch (_) {}
-      container.innerHTML = "";
-    }
+    destroy: () => destroyViewer({ clearDom: true })
   };
 
   try {
+    delete container.__a3d_pendingDestroy;
     container.__a3d_viewer = viewerController;
   } catch (_) {}
 

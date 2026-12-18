@@ -1,90 +1,74 @@
 # LEAN MODE
 
-A privacy-focused, offline-first personal calorie and nutrition tracker designed for web and Android APK.
+A privacy-focused, offline-first personal nutrition, hydration, body-measurement, and resistance-training tracker for web (PWA) and Android APK.
 
 ## Core Invariants
-- **Track, never coach:** No meal plans, diet prescriptions, workout suggestions, or "what to eat next" prompts.
-- **Cardio insight on-request only:** Cardio calculations are accessible strictly upon explicit user request.
-- **No data fabrication:** Unknown foods route to manual entry; nutrition values are never assumed to be zero.
-- **Independent streaks:** Streaks count logged or completed days. Exceeding calorie targets does not break streaks.
-- **Local-first storage:** Data resides in browser `localStorage`. Meal photos are stored in `IndexedDB`. No cloud telemetry.
+- **Track, never coach:** No meal plans, diet prescriptions, or workout prescriptions.
+- **Cardio insight on-request only:** Cardio calculations appear only on explicit user action.
+- **No data fabrication:** Unknown foods route to manual entry; incomplete sets or missing measurements are never fabricated as zero.
+- **Independent streaks:** Streaks count logged or completed days; exceeding calorie targets does not break streaks.
+- **Local-first storage:** Structured data resides in `localStorage` (`lean-mode-data`, schema v3); meal photos reside in `IndexedDB` (`lean-mode-db`). No backend, cloud, or telemetry.
 
-## Quick Start
+## Technology Stack
+- **Frontend:** Vanilla JavaScript ES Modules, HTML5, CSS3
+- **3D Anatomy:** Vendored Three.js v0.160.0 (`GLTFLoader`, `OrbitControls`, `BufferGeometryUtils`) + 2D SVG fallback
+- **PWA / Offline:** `manifest.webmanifest` + `sw.js` (`lean-mode-v18`, network-first with precached offline fallback)
+- **Native Wrapper:** Capacitor 8 (`com.leanmode.tracker`, Android project in `android/`)
+- **Testing:** Node.js built-in test runner (`node --test`) + `tests/browser_runner.html`
 
-### 1. Run Development Server
+## Prerequisites
+- Node.js (v20+ recommended; verified on Node v24)
+- Java 21 (OpenJDK 21) & Android SDK (for Android APK builds)
+
+## Quick Start & Commands
+
 ```powershell
-npm run start
-```
-Open `http://localhost:5173` (or `http://<laptop-ip>:5173` from a phone on the same Wi-Fi).
+# Install Capacitor dependencies (if needed)
+npm install
 
-### 2. Run Test Suite
-```powershell
+# 1. Start local development server (http://localhost:5173)
+npm start
+
+# 2. Run automated Node test suite
 npm test
-# Or: node --test tests/*.test.js
-```
 
-### 3. Build Production Web Distribution
-```powershell
+# 3. Build production bundle into dist/
 npm run build
+
+# 4. Preview production dist/ bundle
 npm run preview
-```
 
-## Android APK Packaging (Capacitor)
-
-The project is initialized with Capacitor (`com.leanmode.tracker`) pointing to `dist/`.
-
-```powershell
-# 1. Build and synchronize web assets into the native Android project
+# 5. Build dist/ and sync assets into Android
 npm run sync
-
-# 2. Open in Android Studio
-npx cap open android
 ```
 
-In Android Studio:
-1. Wait for Gradle sync to complete.
-2. Select **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
-3. Locate `app-debug.apk` and transfer to your device.
+## Android Debug APK Build
+1. Run `npm run build` and `npx cap sync android` (or `npm run sync`).
+2. Build the debug APK:
+   ```powershell
+   cd android
+   .\gradlew.bat assembleDebug --no-daemon
+   ```
+3. Output APK is written to:
+   `android/app/build/outputs/apk/debug/app-debug.apk`
+
+*(Production release signing requires configuring a private keystore outside version control in `android/app/build.gradle`.)*
 
 ## Project Structure
-```text
-├── android/               # Native Android Capacitor wrapper project
-├── assets/                # Application styling, branding, and anatomy diagrams
-├── docs/                  # Architecture specs, roadmaps, and audit logs
-├── human-atlas-main/      # 3D human anatomy mesh buffers and coordinate maps
-├── muscles-3d-main/       # 3D interactive muscle glTF model and React viewer
-├── scripts/               # Zero-dependency build, test, and dev server scripts
-│   ├── build.mjs          # Static asset packager to dist/
-│   ├── server.mjs         # Lightweight local dev/preview HTTP server
-│   ├── verify.mjs         # Invariant & specification verification runner
-│   └── sync-anatomy.mjs   # Anatomy asset synchronization tool
-├── src/                   # Active application source
-│   ├── anatomy-3d.js      # Three.js 3D model canvas & viewer controller
-│   ├── anatomy-svg.js     # High-fidelity SVG muscle trace viewer & heatmap
-│   ├── food-estimator.js  # Heuristic natural language Indian food parser
-│   ├── heatmap.js         # Interactive muscle heatmap rendering logic
-│   ├── idb.js             # Zero-dependency IndexedDB storage for photo blobs
-│   ├── main.js            # SPA views, navigation bus, and event controllers
-│   ├── muscle-data.js     # Anatomical muscle groups, exercise mappings & recovery data
-│   ├── recovery.js        # Recovery score calculations and fatigue state tracking
-│   ├── store.js           # Mifflin-St Jeor BMR/TDEE math, streak & state manager
-│   └── style.css          # Responsive athletic editorial stylesheet
-├── stage2-assembly/       # Offline food database assembly scripts and USDA/ISA tables
-├── tests/                 # Automated unit tests (Node test runner)
-│   ├── store.test.js      # Unit tests for calculations, migration, & estimators
-│   ├── recovery.test.js   # Unit tests for muscle fatigue & recovery formulas
-│   └── validator.test.js  # Schema & storage boundary unit tests
-├── capacitor.config.json  # Capacitor native configuration
-├── icon.svg               # App vector icon & PWA maskable icon
-├── index.html             # Single-page application entry HTML
-├── manifest.webmanifest   # PWA manifest metadata
-├── package.json           # Scripts and Capacitor dependencies
-├── SUMMARY.md             # Complete workspace audit & deduplication log
-└── sw.js                  # Service Worker cache-first offline manager
-```
+See [docs/WORKSPACE_STRUCTURE.md](docs/WORKSPACE_STRUCTURE.md) for the full directory map, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module and storage architecture, [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for workflows, and [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md) for Git practices.
 
-## Data & Backups
-- **Structured Data:** Full state JSON backup includes profile, food entries, custom food items, workouts, and measurements.
-- **Merge vs Replace:** Distinct operations with full pre-validation before mutating state.
-- **CSV Exports:** Individual CSV downloads for food entries, workouts, and body measurements.
-- **Photos:** Stored locally in `IndexedDB` (`lean-mode-db`) and excluded from lightweight JSON backups.
+```text
+├── android/          # Capacitor Android project
+├── assets/           # 2D anatomy PNGs (anatomy/) and 3D GLB models (models/)
+├── dist/             # Production web bundle built by scripts/build.mjs
+├── docs/             # Architecture, development, Git guides, roadmaps & reports
+├── graphify-out/     # Generated Graphify code knowledge graph
+├── NO NEED/          # Preserved archives, backups, scratch scripts & reference repos
+├── scripts/          # build.mjs and server.mjs
+├── src/              # Production ES modules, style.css, and vendored Three.js
+├── tests/            # 31 Node test files, Node shims, and browser_runner.html
+├── index.html        # Application shell & importmap
+├── manifest.webmanifest
+├── package.json
+└── sw.js             # Service Worker precache & offline handler
+```

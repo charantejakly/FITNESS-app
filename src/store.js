@@ -6,10 +6,12 @@ export const DEFAULT_PROFILE = {
   age: "20",
   height: "178",
   weight: "80",
+  weightTarget: "",
   lowerWaist: "92",
   upperAbdomen: "85",
   activity: "1.2",
   goal: "maintain",
+  goalMode: "auto",
   targetCalories: "",
   proteinTarget: "",
   carbsTarget: "",
@@ -17,10 +19,257 @@ export const DEFAULT_PROFILE = {
   fibreTarget: "",
   foodEnvironment: "College mess",
   dietaryPattern: "Omnivore",
-  weighInCadence: "Weekly"
+  weighInCadence: "Weekly",
+  traineeLevel: "intermediate",
+  progressionMode: "linear"
 };
 
 export const CURRENT_SCHEMA_VERSION = 3;
+
+/**
+ * Normalizes a profile target weight input (kg).
+ * Empty input returns "" (no target). Valid finite values in [20, 400] are rounded to 1 decimal place as a string.
+ * Invalid, non-finite, or out-of-range values return null.
+ */
+export function normalizeWeightTarget(raw) {
+  if (raw === undefined || raw === null) return "";
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return "";
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 20 || num > 400) return null;
+  return String(Math.round(num * 10) / 10);
+}
+
+const VALID_TRAINEE_LEVELS = new Set(["beginner", "intermediate", "advanced"]);
+const VALID_PROGRESSION_MODES = new Set(["linear", "greyskull", "double", "time", "off"]);
+
+export function normalizeTraineeLevel(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return "intermediate";
+  const val = String(raw).trim().toLowerCase();
+  return VALID_TRAINEE_LEVELS.has(val) ? val : null;
+}
+
+export function normalizeProgressionMode(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return "linear";
+  const val = String(raw).trim().toLowerCase();
+  return VALID_PROGRESSION_MODES.has(val) ? val : null;
+}
+
+export const GOAL_LABELS = {
+  maintain: "Maintain",
+  cut: "Lose",
+  gain: "Gain"
+};
+
+/**
+ * Computes an automatic goal recommendation from profile data:
+ * - Priority A: Explicit target weight (0.5 kg tolerance)
+ * - Priority B: Adult BMI screening (age >= 20; screening only, not diagnosis)
+ * - Priority C: Neutral Maintain fallback for under-20 or insufficient data
+ */
+export function recommendGoalFromProfile(profile) {
+  const p = profile && typeof profile === "object" ? profile : {};
+  const weight = Number(p.weight);
+  const hasWeight = String(p.weight ?? "").trim() !== "" && Number.isFinite(weight) && weight > 0;
+
+  const rawTarget = String(p.weightTarget ?? "").trim();
+  const target = Number(rawTarget);
+  if (rawTarget !== "" && Number.isFinite(target) && target > 0 && hasWeight) {
+    const diff = target - weight;
+    if (diff < -0.5) {
+      return {
+        goal: "cut",
+        label: GOAL_LABELS.cut,
+        source: "target_weight",
+        reason: `Target weight (${target} kg) is below your current weight (${weight} kg).`
+      };
+    }
+    if (diff > 0.5) {
+      return {
+        goal: "gain",
+        label: GOAL_LABELS.gain,
+        source: "target_weight",
+        reason: `Target weight (${target} kg) is above your current weight (${weight} kg).`
+      };
+    }
+    return {
+      goal: "maintain",
+      label: GOAL_LABELS.maintain,
+      source: "target_weight",
+      reason: `Target weight (${target} kg) is within 0.5 kg of your current weight (${weight} kg).`
+    };
+  }
+
+  const age = Number(p.age);
+  const hasAge = String(p.age ?? "").trim() !== "" && Number.isFinite(age) && age > 0;
+  if (hasAge && age < 20) {
+    return {
+      goal: "maintain",
+      label: GOAL_LABELS.maintain,
+      source: "under_20",
+      reason: "Adult BMI thresholds are not applied under age 20. Set an explicit target weight or choose a goal manually if needed."
+    };
+  }
+
+  const heightCm = Number(p.height);
+  const hasHeight = String(p.height ?? "").trim() !== "" && Number.isFinite(heightCm) && heightCm > 0;
+  if (!hasWeight || !hasHeight || !hasAge) {
+    return {
+      goal: "maintain",
+      label: GOAL_LABELS.maintain,
+      source: "insufficient_data",
+      reason: "More profile information (weight, height, and age) is needed for an automatic recommendation."
+    };
+  }
+
+  const bmi = Math.round((weight / ((heightCm / 100) ** 2)) * 10) / 10;
+  const bmiNote = "BMI is a screening measure, not a diagnosis; it cannot distinguish muscle from body fat.";
+
+  if (bmi < 18.5) {
+    return {
+      goal: "gain",
+      label: GOAL_LABELS.gain,
+      source: "bmi",
+      bmi,
+      reason: `BMI ${bmi} is below 18.5 (screening suggestion: Gain). ${bmiNote}`
+    };
+  }
+  if (bmi < 25) {
+    return {
+      goal: "maintain",
+      label: GOAL_LABELS.maintain,
+      source: "bmi",
+      bmi,
+      reason: `BMI ${bmi} is between 18.5 and 24.9 (screening suggestion: Maintain). ${bmiNote}`
+    };
+  }
+  if (bmi < 30) {
+    return {
+      goal: "cut",
+      label: GOAL_LABELS.cut,
+      source: "bmi",
+      bmi,
+      tentative: true,
+      reason: `BMI ${bmi} is 25–29.9 (tentative suggestion: Lose). ${bmiNote}`
+    };
+  }
+  return {
+    goal: "cut",
+    label: GOAL_LABELS.cut,
+    source: "bmi",
+    bmi,
+    tentative: true,
+    professionalGuidance: true,
+    reason: `BMI ${bmi} is 30 or above (tentative suggestion: Lose). Consider consulting a qualified healthcare professional for personalized guidance. ${bmiNote}`
+  };
+}
+
+/**
+ * Resolves the effective profile goal, respecting explicit manual overrides.
+ */
+export function resolveProfileGoal(profile) {
+  const p = profile && typeof profile === "object" ? profile : {};
+  const recommendation = recommendGoalFromProfile(p);
+  const validGoals = new Set(["maintain", "cut", "gain"]);
+  if (p.goalMode === "manual" && validGoals.has(p.goal)) {
+    return {
+      goal: p.goal,
+      label: GOAL_LABELS[p.goal],
+      isManual: true,
+      recommendation
+    };
+  }
+  return {
+    goal: recommendation.goal,
+    label: recommendation.label,
+    isManual: false,
+    recommendation
+  };
+}
+
+/**
+ * Builds an independent draft copy of a logged workout for repeating on targetDate.
+ * Strips original id/createdAt/loggingStatus/detailStatus so saving creates a fresh record.
+ * Legacy or exerciseless workouts keep an empty exercises array without inventing sets.
+ */
+export function createRepeatWorkoutDraft(sourceWorkout, targetDate, generateIdFn = uid) {
+  if (!sourceWorkout || typeof sourceWorkout !== "object") return null;
+  const isLegacySource = sourceWorkout.isLegacy === true || !Array.isArray(sourceWorkout.exercises) || sourceWorkout.exercises.length === 0;
+  const exercises = isLegacySource
+    ? []
+    : sourceWorkout.exercises.map((ex) => ({
+        name: String(ex?.name || ""),
+        category: String(ex?.category || "Strength"),
+        isCustom: Boolean(ex?.isCustom),
+        muscleMapping: ex?.muscleMapping
+          ? {
+              primary: Array.isArray(ex.muscleMapping.primary) ? [...ex.muscleMapping.primary] : [],
+              secondary: Array.isArray(ex.muscleMapping.secondary) ? [...ex.muscleMapping.secondary] : []
+            }
+          : { primary: [], secondary: [] },
+        sets: (Array.isArray(ex?.sets) ? ex.sets : []).map((s) => ({
+          reps: Number(s?.reps) || 1,
+          weight: Number(s?.weight) || 0,
+          ...(s?.effort ? { effort: String(s.effort) } : {})
+        }))
+      }));
+
+  return {
+    id: generateIdFn(),
+    date: targetDate,
+    time: new Date().toTimeString().slice(0, 5),
+    title: String(sourceWorkout.title || "Workout Session"),
+    type: String(sourceWorkout.type || "Gym"),
+    ...(sourceWorkout.minutes !== undefined && sourceWorkout.minutes !== "" ? { minutes: sourceWorkout.minutes } : {}),
+    ...(sourceWorkout.distance !== undefined && sourceWorkout.distance !== "" ? { distance: sourceWorkout.distance } : {}),
+    ...(sourceWorkout.note ? { note: String(sourceWorkout.note) } : {}),
+    isLegacy: false,
+    exercises
+  };
+}
+
+export const NUTRITION_LIMITS = {
+  calories: 10000,
+  protein: 1000,
+  carbs: 2000,
+  fat: 1000,
+  fibre: 500
+};
+
+export const MAX_BACKUP_ARRAY_ITEMS = 50000;
+export const MAX_BACKUP_ATTACHMENTS = 10000;
+export const STORAGE_QUOTA_WARNING_THRESHOLD = 0.8;
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function findUnsafeObjectIssue(node, seen = new Set()) {
+  if (!node || typeof node !== "object") return null;
+  if (seen.has(node)) return "Cyclic object reference is not allowed in backup payload.";
+  seen.add(node);
+
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      const issue = findUnsafeObjectIssue(node[i], seen);
+      if (issue) return issue;
+    }
+    seen.delete(node);
+    return null;
+  }
+
+  const proto = Object.getPrototypeOf(node);
+  if (proto !== Object.prototype && proto !== null) {
+    return "Backup contains an invalid non-plain object prototype.";
+  }
+
+  for (const key of Object.getOwnPropertyNames(node)) {
+    if (UNSAFE_OBJECT_KEYS.has(key)) {
+      return `Backup rejected: forbidden property key '${key}' detected.`;
+    }
+    const issue = findUnsafeObjectIssue(node[key], seen);
+    if (issue) return issue;
+  }
+  seen.delete(node);
+  return null;
+}
 
 export const blankData = () => ({
   version: CURRENT_SCHEMA_VERSION,
@@ -198,12 +447,18 @@ export function validateEntry(entry, index = 0, { isLegacy = false } = {}) {
   if (typeof entry.calories !== "number" || !Number.isFinite(entry.calories) || entry.calories < 0) {
     return { valid: false, error: `${prefix}: calories must be a finite, non-negative number.` };
   }
+  if (entry.calories > NUTRITION_LIMITS.calories) {
+    return { valid: false, error: `${prefix}: calories exceeds maximum limit of ${NUTRITION_LIMITS.calories}.` };
+  }
 
   const macroFields = ["protein", "carbs", "fat", "fibre"];
   for (const field of macroFields) {
     if (entry[field] !== undefined && entry[field] !== null) {
       if (typeof entry[field] !== "number" || !Number.isFinite(entry[field]) || entry[field] < 0) {
         return { valid: false, error: `${prefix}: ${field} must be a finite, non-negative number.` };
+      }
+      if (entry[field] > NUTRITION_LIMITS[field]) {
+        return { valid: false, error: `${prefix}: ${field} exceeds maximum limit of ${NUTRITION_LIMITS[field]}.` };
       }
     }
   }
@@ -295,11 +550,17 @@ export function validateCustomFood(item, index = 0) {
   if (typeof item.calories !== "number" || !Number.isFinite(item.calories) || item.calories < 0) {
     return { valid: false, error: `${prefix}: calories must be a finite, non-negative number.` };
   }
+  if (item.calories > NUTRITION_LIMITS.calories) {
+    return { valid: false, error: `${prefix}: calories exceeds maximum limit of ${NUTRITION_LIMITS.calories}.` };
+  }
   const macroFields = ["protein", "carbs", "fat", "fibre"];
   for (const field of macroFields) {
     if (item[field] !== undefined && item[field] !== null) {
       if (typeof item[field] !== "number" || !Number.isFinite(item[field]) || item[field] < 0) {
         return { valid: false, error: `${prefix}: ${field} must be a finite, non-negative number.` };
+      }
+      if (item[field] > NUTRITION_LIMITS[field]) {
+        return { valid: false, error: `${prefix}: ${field} exceeds maximum limit of ${NUTRITION_LIMITS[field]}.` };
       }
     }
   }
@@ -375,6 +636,10 @@ export function validateBackup(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return { valid: false, error: "Backup must be a valid JSON object." };
   }
+  const safetyIssue = findUnsafeObjectIssue(obj);
+  if (safetyIssue) {
+    return { valid: false, error: safetyIssue };
+  }
   if (obj.version !== undefined && (typeof obj.version !== "number" || !Number.isFinite(obj.version) || obj.version < 1 || obj.version > CURRENT_SCHEMA_VERSION)) {
     return { valid: false, error: "Unsupported backup schema version." };
   }
@@ -384,6 +649,9 @@ export function validateBackup(obj) {
   if (!Array.isArray(obj.entries)) {
     return { valid: false, error: "Invalid backup: 'entries' must be an array." };
   }
+  if (obj.entries.length > MAX_BACKUP_ARRAY_ITEMS) {
+    return { valid: false, error: `Invalid backup: 'entries' exceeds limit of ${MAX_BACKUP_ARRAY_ITEMS} items.` };
+  }
   for (let i = 0; i < obj.entries.length; i++) {
     const res = validateEntry(obj.entries[i], i, { isLegacy });
     if (!res.valid) return res;
@@ -392,6 +660,9 @@ export function validateBackup(obj) {
   if (obj.measurements !== undefined) {
     if (!Array.isArray(obj.measurements)) {
       return { valid: false, error: "Invalid backup: 'measurements' must be an array." };
+    }
+    if (obj.measurements.length > MAX_BACKUP_ARRAY_ITEMS) {
+      return { valid: false, error: `Invalid backup: 'measurements' exceeds limit of ${MAX_BACKUP_ARRAY_ITEMS} items.` };
     }
     for (let i = 0; i < obj.measurements.length; i++) {
       const res = validateMeasurement(obj.measurements[i], i, { isLegacy });
@@ -403,6 +674,9 @@ export function validateBackup(obj) {
     if (!Array.isArray(obj.workouts)) {
       return { valid: false, error: "Invalid backup: 'workouts' must be an array." };
     }
+    if (obj.workouts.length > MAX_BACKUP_ARRAY_ITEMS) {
+      return { valid: false, error: `Invalid backup: 'workouts' exceeds limit of ${MAX_BACKUP_ARRAY_ITEMS} items.` };
+    }
     for (let i = 0; i < obj.workouts.length; i++) {
       const res = validateWorkout(obj.workouts[i], i, { isLegacy });
       if (!res.valid) return res;
@@ -412,6 +686,9 @@ export function validateBackup(obj) {
   if (obj.customFoods !== undefined) {
     if (!Array.isArray(obj.customFoods)) {
       return { valid: false, error: "Invalid backup: 'customFoods' must be an array." };
+    }
+    if (obj.customFoods.length > MAX_BACKUP_ARRAY_ITEMS) {
+      return { valid: false, error: `Invalid backup: 'customFoods' exceeds limit of ${MAX_BACKUP_ARRAY_ITEMS} items.` };
     }
     for (let i = 0; i < obj.customFoods.length; i++) {
       const res = validateCustomFood(obj.customFoods[i], i);
@@ -423,6 +700,9 @@ export function validateBackup(obj) {
     if (!Array.isArray(obj.customExercises)) {
       return { valid: false, error: "Invalid backup: 'customExercises' must be an array." };
     }
+    if (obj.customExercises.length > MAX_BACKUP_ARRAY_ITEMS) {
+      return { valid: false, error: `Invalid backup: 'customExercises' exceeds limit of ${MAX_BACKUP_ARRAY_ITEMS} items.` };
+    }
     for (let i = 0; i < obj.customExercises.length; i++) {
       const res = validateCustomExercise(obj.customExercises[i], i);
       if (!res.valid) return res;
@@ -432,6 +712,9 @@ export function validateBackup(obj) {
   if (obj.completedDays !== undefined) {
     if (!Array.isArray(obj.completedDays)) {
       return { valid: false, error: "Invalid backup: 'completedDays' must be an array." };
+    }
+    if (obj.completedDays.length > MAX_BACKUP_ARRAY_ITEMS) {
+      return { valid: false, error: `Invalid backup: 'completedDays' exceeds limit of ${MAX_BACKUP_ARRAY_ITEMS} items.` };
     }
     for (let i = 0; i < obj.completedDays.length; i++) {
       const d = obj.completedDays[i];
@@ -490,7 +773,11 @@ export function validateBackup(obj) {
     if (!obj.attachments || typeof obj.attachments !== "object" || Array.isArray(obj.attachments)) {
       return { valid: false, error: "Invalid backup: 'attachments' must be an object." };
     }
-    for (const [key, item] of Object.entries(obj.attachments)) {
+    const attachmentEntries = Object.entries(obj.attachments);
+    if (attachmentEntries.length > MAX_BACKUP_ATTACHMENTS) {
+      return { valid: false, error: `Invalid backup: 'attachments' exceeds limit of ${MAX_BACKUP_ATTACHMENTS} items.` };
+    }
+    for (const [key, item] of attachmentEntries) {
       if (typeof key !== "string" || !key.trim()) {
         return { valid: false, error: "Invalid backup: attachment map key must be a non-empty string." };
       }
@@ -595,9 +882,13 @@ export function normalizeMeasurement(m) {
   const res = { ...m };
 
   if (res.weight !== undefined && res.weight !== null) {
-    const w = toUnambiguousNumber(res.weight);
-    if (w !== undefined && w > 0) {
-      res.weight = w;
+    if (typeof res.weight === "string" && !res.weight.trim()) {
+      delete res.weight;
+    } else {
+      const w = toUnambiguousNumber(res.weight);
+      if (w !== undefined && w > 0) {
+        res.weight = w;
+      }
     }
   }
 
@@ -616,6 +907,67 @@ export function normalizeMeasurement(m) {
   }
 
   return res;
+}
+
+/**
+ * Validates and sanitizes measurement modal form inputs.
+ * - Date must be a valid calendar date (YYYY-MM-DD).
+ * - At least one numeric measurement (weight, waist, or upperAbdomen) is required.
+ * - Weight must be finite and in [20, 400] kg.
+ * - Waist and upperAbdomen must be finite and in [0, 250] cm.
+ * - Empty optional fields are omitted rather than converted to 0.
+ */
+export function validateMeasurementInput(values) {
+  const errors = {};
+  const src = values && typeof values === "object" ? values : {};
+
+  const date = String(src.date ?? "").trim();
+  if (!isValidCalendarDate(date)) {
+    errors.date = "Enter a valid calendar date (YYYY-MM-DD).";
+  }
+
+  const sanitized = { date };
+  let hasAnyMeasurement = false;
+
+  const rawWeight = src.weight === undefined || src.weight === null ? "" : String(src.weight).trim();
+  if (rawWeight !== "") {
+    const w = Number(rawWeight);
+    if (!Number.isFinite(w) || w < 20 || w > 400) {
+      errors.weight = "Weight must be a finite number between 20 and 400 kg.";
+    } else {
+      sanitized.weight = Math.round(w * 10) / 10;
+      hasAnyMeasurement = true;
+    }
+  }
+
+  const rawWaist = src.waist === undefined || src.waist === null ? "" : String(src.waist).trim();
+  if (rawWaist !== "") {
+    const waist = Number(rawWaist);
+    if (!Number.isFinite(waist) || waist < 0 || waist > 250) {
+      errors.waist = "Lower waist must be a finite number between 0 and 250 cm.";
+    } else {
+      sanitized.waist = Math.round(waist * 10) / 10;
+      hasAnyMeasurement = true;
+    }
+  }
+
+  const rawUpperAbdomen = src.upperAbdomen === undefined || src.upperAbdomen === null ? "" : String(src.upperAbdomen).trim();
+  if (rawUpperAbdomen !== "") {
+    const ua = Number(rawUpperAbdomen);
+    if (!Number.isFinite(ua) || ua < 0 || ua > 250) {
+      errors.upperAbdomen = "Upper abdomen must be a finite number between 0 and 250 cm.";
+    } else {
+      sanitized.upperAbdomen = Math.round(ua * 10) / 10;
+      hasAnyMeasurement = true;
+    }
+  }
+
+  if (!hasAnyMeasurement && !errors.weight && !errors.waist && !errors.upperAbdomen) {
+    errors.form = "Enter at least one measurement (weight, lower waist, or upper abdomen).";
+  }
+
+  const valid = Object.keys(errors).length === 0;
+  return valid ? { valid: true, errors: {}, sanitized } : { valid: false, errors };
 }
 
 export function normalizeWorkout(w) {
@@ -776,9 +1128,8 @@ export function migrateData(stored) {
 
   const isMigratingFromPreV3 = sourceVersion < 3;
 
-  const migratedWorkouts = (stored.workouts || []).map((w) => {
-    if (!w || typeof w !== "object") return w;
-
+  const rawWorkouts = Array.isArray(stored.workouts) ? stored.workouts.filter((w) => w && typeof w === "object" && !Array.isArray(w)) : [];
+  const migratedWorkouts = rawWorkouts.map((w) => {
     // Strict legacy classification based on source schema version
     const isLegacy = isMigratingFromPreV3 ? true : (w.isLegacy === true);
 
@@ -814,11 +1165,27 @@ export function migrateData(stored) {
     };
   });
 
+  const safeEntries = Array.isArray(stored.entries)
+    ? stored.entries
+      .filter((e) => e && typeof e === "object" && !Array.isArray(e) && typeof e.name === "string" && e.name.trim())
+      .map((e) => {
+        if (!isMigratingFromPreV3) return e;
+        const copy = { ...e };
+        for (const mf of ["protein", "carbs", "fat", "fibre"]) {
+          if (typeof copy[mf] === "number" && copy[mf] < 0) delete copy[mf];
+        }
+        return copy;
+      })
+    : [];
+
   const rawMigrated = {
     ...blankData(),
     ...stored,
-    profile: { ...DEFAULT_PROFILE, ...(stored.profile || {}) },
-    entries: Array.isArray(stored.entries) ? stored.entries : [],
+    profile: {
+      ...DEFAULT_PROFILE,
+      ...(stored.profile && typeof stored.profile === "object" && !Array.isArray(stored.profile) ? stored.profile : {})
+    },
+    entries: safeEntries,
     measurements: Array.isArray(stored.measurements) ? stored.measurements : [],
     workouts: migratedWorkouts,
     customFoods: Array.isArray(stored.customFoods) ? stored.customFoods : [],
@@ -1508,6 +1875,184 @@ export function targetCalories(profile) {
   return Number(profile?.targetCalories) || calculateTdee(profile) || 0;
 }
 
+/**
+ * Computes a non-prescriptive daily calorie target assessment reusing existing BMR/TDEE logic.
+ * - Ages < 20: skips adult BMI screening and automatic deficit/bulk suggestions.
+ * - Missing/invalid profile fields: explains what is missing without inventing values.
+ * - Adult BMI >= 20: provides screening category, maintenance TDEE, and conservative guidance.
+ */
+export function assessCalorieTargetRecommendation(profile) {
+  const p = profile && typeof profile === "object" ? profile : {};
+  const missingFields = [];
+  if (p.sex !== "male" && p.sex !== "female") missingFields.push("sex");
+  const age = Number(p.age);
+  if (String(p.age ?? "").trim() === "" || !Number.isFinite(age) || age <= 0) missingFields.push("age");
+  const heightCm = Number(p.height);
+  if (String(p.height ?? "").trim() === "" || !Number.isFinite(heightCm) || heightCm <= 0) missingFields.push("height");
+  const weight = Number(p.weight);
+  if (String(p.weight ?? "").trim() === "" || !Number.isFinite(weight) || weight <= 0) missingFields.push("weight");
+
+  const bmr = calculateBmr(p);
+  const tdee = calculateTdee(p);
+  const disclaimer = "Your calorie estimate is based on your profile information and activity level. BMI provides a screening indication based on height and weight, but it does not measure body fat or distinguish muscle from fat. Your calorie target is an estimate, not a medical prescription. Adjust it based on your progress and seek professional guidance when appropriate.";
+
+  if (missingFields.length > 0 || !bmr || !tdee) {
+    return {
+      status: "missing_info",
+      missingFields,
+      bmr: null,
+      tdee: null,
+      bmi: null,
+      bmiCategory: null,
+      approach: "Complete profile required",
+      suggestedTarget: null,
+      explanation: `Missing or invalid profile details (${missingFields.join(", ") || "profile metrics"}). Enter valid age, sex, height, and weight to estimate BMR and maintenance calories.`,
+      disclaimer
+    };
+  }
+
+  if (age < 20) {
+    return {
+      status: "under_20",
+      missingFields: [],
+      bmr,
+      tdee,
+      bmi: null,
+      bmiCategory: "Age-specific assessment needed (under 20)",
+      approach: "Age-specific assessment needed",
+      suggestedTarget: null,
+      explanation: "Adult BMI classifications and automatic calorie deficit or bulk recommendations are not applied under age 20. Your estimated maintenance energy is shown for reference only.",
+      disclaimer
+    };
+  }
+
+  const bmi = Math.round((weight / ((heightCm / 100) ** 2)) * 10) / 10;
+  const resolved = resolveProfileGoal({ ...p, age: String(age), height: String(heightCm), weight: String(weight) });
+  const hasExplicitChoice = resolved.isManual || resolved.recommendation.source === "target_weight";
+  const minSafe = p.sex === "female" ? 1200 : 1500;
+  const conservativeDeficit = tdee > minSafe ? Math.max(minSafe, tdee - 300) : null;
+
+  if (bmi < 18.5) {
+    if (hasExplicitChoice && resolved.goal === "cut") {
+      return {
+        status: "underweight_conflict",
+        missingFields: [],
+        bmr,
+        tdee,
+        bmi,
+        bmiCategory: "Underweight (< 18.5)",
+        approach: "User goal preserved — professional guidance advised",
+        suggestedTarget: null,
+        explanation: `Your selected goal (${resolved.label}) conflicts with your Underweight BMI screening (${bmi}). Your choice is preserved, but an automatic deficit target is not generated. Consult a qualified healthcare professional.`,
+        disclaimer
+      };
+    }
+    return {
+      status: "underweight",
+      missingFields: [],
+      bmr,
+      tdee,
+      bmi,
+      bmiCategory: "Underweight (< 18.5)",
+      approach: "Maintenance reference (deficit not recommended)",
+      suggestedTarget: null,
+      explanation: "A calorie deficit is not recommended based on this BMI screening. Gradual weight gain may be appropriate with qualified professional guidance rather than an automatic surplus.",
+      disclaimer
+    };
+  }
+
+  if (bmi < 25) {
+    if (hasExplicitChoice && resolved.goal === "cut") {
+      return {
+        status: "healthy",
+        missingFields: [],
+        bmr,
+        tdee,
+        bmi,
+        bmiCategory: "Healthy weight (18.5–24.9)",
+        approach: conservativeDeficit !== null ? "Conservative deficit aligned with your goal" : "Maintenance reference (below deficit floor)",
+        suggestedTarget: conservativeDeficit,
+        explanation: conservativeDeficit !== null
+          ? "Your BMI is in the healthy range and your selected goal is Lose. A conservative deficit is shown, while maintenance remains a valid baseline."
+          : `Your BMI is in the healthy range, and your estimated maintenance (${tdee} kcal) is at or below the ${minSafe} kcal conservative floor, so an automatic deficit target is not suggested.`,
+        disclaimer
+      };
+    }
+    return {
+      status: "healthy",
+      missingFields: [],
+      bmr,
+      tdee,
+      bmi,
+      bmiCategory: "Healthy weight (18.5–24.9)",
+      approach: "Maintenance baseline",
+      suggestedTarget: tdee,
+      explanation: "Maintenance calories are a reasonable default. You remain free to choose a separate body-composition goal without assuming you must bulk or cut.",
+      disclaimer
+    };
+  }
+
+  if (bmi < 30) {
+    if (hasExplicitChoice && resolved.goal === "gain") {
+      return {
+        status: "overweight_conflict",
+        missingFields: [],
+        bmr,
+        tdee,
+        bmi,
+        bmiCategory: "Overweight (25.0–29.9)",
+        approach: "User goal preserved — discrepancy noted",
+        suggestedTarget: null,
+        explanation: `Your selected goal (Gain) differs from the Overweight BMI screening category (${bmi}). Your preference is preserved without generating an automatic surplus or deficit; note that BMI cannot distinguish muscle from body fat.`,
+        disclaimer
+      };
+    }
+    if (hasExplicitChoice && resolved.goal === "maintain") {
+      return {
+        status: "overweight_maintain",
+        missingFields: [],
+        bmr,
+        tdee,
+        bmi,
+        bmiCategory: "Overweight (25.0–29.9)",
+        approach: "Maintenance aligned with your goal",
+        suggestedTarget: tdee,
+        explanation: "Your selected goal is Maintain, so estimated maintenance calories are suggested. Note that BMI cannot distinguish muscle mass from body fat.",
+        disclaimer
+      };
+    }
+    return {
+      status: "overweight",
+      missingFields: [],
+      bmr,
+      tdee,
+      bmi,
+      bmiCategory: "Overweight (25.0–29.9)",
+      approach: conservativeDeficit !== null ? "Maintenance or conservative deficit" : "Maintenance reference (below deficit floor)",
+      suggestedTarget: conservativeDeficit,
+      explanation: conservativeDeficit !== null
+        ? "Gradual fat loss may be appropriate if your goal is reducing body fat. Note that BMI cannot distinguish muscle mass from body fat, so muscular individuals should not rely on BMI alone."
+        : `Your estimated maintenance (${tdee} kcal) is at or below the ${minSafe} kcal conservative floor, so an automatic deficit target is not suggested.`,
+      disclaimer
+    };
+  }
+
+  return {
+    status: hasExplicitChoice && resolved.goal !== "cut" ? "obesity_conflict" : "obesity",
+    missingFields: [],
+    bmr,
+    tdee,
+    bmi,
+    bmiCategory: "Obesity screening category (≥ 30.0)",
+    approach: "Individualized professional guidance",
+    suggestedTarget: null,
+    explanation: hasExplicitChoice && resolved.goal !== "cut"
+      ? `Your selected goal (${resolved.label}) differs from the Obesity BMI screening category (${bmi}). Your choice is preserved, and individualized guidance from a qualified healthcare professional is recommended without automatic calorie prescriptions.`
+      : "BMI indicates a higher screening category where individualized guidance from a qualified healthcare professional is appropriate. Automatic calorie restriction is not prescribed.",
+    disclaimer
+  };
+}
+
 // Streak counts consecutive days with logged food or explicit day completion up to today/reference date
 // Note: Exceeding calories does NOT break a streak; streaks measure tracking consistency!
 export function streak(entries, today = localDate(), completedDays = []) {
@@ -1579,7 +2124,11 @@ export function calculateProgressAnalytics(appData, endDate = localDate(), range
   let totalProtein = 0;
   let totalCarbs = 0;
   let totalFat = 0;
+  let totalFibre = 0;
   let foodLoggedDays = 0;
+
+  let totalWaterMl = 0;
+  let hydrationLoggedDays = 0;
 
   let totalWorkouts = 0;
   let totalSets = 0;
@@ -1594,23 +2143,54 @@ export function calculateProgressAnalytics(appData, endDate = localDate(), range
   const workouts = appData?.workouts || [];
   const measurements = appData?.measurements || [];
   const completedDays = appData?.completedDays || [];
+  const waterLogs = appData?.waterLogs && typeof appData.waterLogs === "object" ? appData.waterLogs : {};
+
+  // Index records by date in a single O(N) pass to avoid O(N * D) per-day filtering
+  const indexByDate = (items) => {
+    const map = new Map();
+    for (const item of items) {
+      const d = item?.date;
+      if (!d) continue;
+      let bucket = map.get(d);
+      if (!bucket) {
+        bucket = [];
+        map.set(d, bucket);
+      }
+      bucket.push(item);
+    }
+    return map;
+  };
+
+  const entriesByDate = indexByDate(entries);
+  const workoutsByDate = indexByDate(workouts);
+  const measurementsByDate = indexByDate(measurements);
+  const completedSet = new Set(completedDays);
 
   const dayStats = days.map((date) => {
-    const dayEntries = entries.filter((x) => x.date === date);
-    const dayWorkouts = workouts.filter((x) => x.date === date);
-    const dayMeasurements = measurements.filter((x) => x.date === date);
-    const isCompleted = completedDays.includes(date);
+    const dayEntries = entriesByDate.get(date) || [];
+    const dayWorkouts = workoutsByDate.get(date) || [];
+    const dayMeasurements = measurementsByDate.get(date) || [];
+    const isCompleted = completedSet.has(date);
 
     const totals = nutrition(dayEntries);
     const hasFood = dayEntries.length > 0;
     const hasWorkout = dayWorkouts.length > 0;
+    const rawWater = waterLogs[date];
+    const hasHydration = rawWater !== undefined && rawWater !== null && Number.isFinite(Number(rawWater));
+    const waterMl = hasHydration ? Math.max(0, Number(rawWater)) : null;
 
     if (hasFood) {
       totalCalories += totals.calories;
       totalProtein += totals.protein;
       totalCarbs += totals.carbs;
       totalFat += totals.fat;
+      totalFibre += totals.fibre || 0;
       foodLoggedDays += 1;
+    }
+
+    if (hasHydration) {
+      totalWaterMl += waterMl;
+      hydrationLoggedDays += 1;
     }
 
     let daySets = 0;
@@ -1671,7 +2251,9 @@ export function calculateProgressAnalytics(appData, endDate = localDate(), range
       distance: dayDistance,
       primaryMuscles: Array.from(dayMuscles),
       weight: latestWeight,
-      waist: latestWaist
+      waist: latestWaist,
+      hasHydration,
+      waterMl
     };
   });
 
@@ -1679,6 +2261,8 @@ export function calculateProgressAnalytics(appData, endDate = localDate(), range
   const avgProtein = foodLoggedDays ? Math.round(totalProtein / foodLoggedDays) : null;
   const avgCarbs = foodLoggedDays ? Math.round(totalCarbs / foodLoggedDays) : null;
   const avgFat = foodLoggedDays ? Math.round(totalFat / foodLoggedDays) : null;
+  const avgFibre = foodLoggedDays ? Math.round((totalFibre / foodLoggedDays) * 10) / 10 : null;
+  const avgWaterMl = hydrationLoggedDays ? Math.round(totalWaterMl / hydrationLoggedDays) : null;
 
   const topMuscles = Object.entries(muscleSetsMap)
     .map(([id, sets]) => ({ id, sets }))
@@ -1688,6 +2272,7 @@ export function calculateProgressAnalytics(appData, endDate = localDate(), range
     days: dayStats,
     rangeDays,
     foodLoggedDays,
+    hydrationLoggedDays,
     workoutLoggedDays,
     bothLoggedDays,
     completedDaysCount,
@@ -1695,6 +2280,10 @@ export function calculateProgressAnalytics(appData, endDate = localDate(), range
     avgProtein,
     avgCarbs,
     avgFat,
+    avgFibre,
+    totalFibre: Math.round(totalFibre * 10) / 10,
+    totalWaterMl,
+    avgWaterMl,
     totalWorkouts,
     totalSets,
     totalMinutes,
@@ -1810,4 +2399,63 @@ export function mergeData(existing, incoming) {
   };
 
   return normalizeData(merged);
+}
+
+/**
+ * Requests durable persistent storage so the browser avoids evicting localStorage/IndexedDB under pressure.
+ */
+export async function requestPersistentStorage(storageManager = typeof navigator !== "undefined" ? navigator.storage : null) {
+  if (!storageManager) {
+    return { supported: false, persisted: false };
+  }
+  try {
+    let already = false;
+    if (typeof storageManager.persisted === "function") {
+      already = Boolean(await storageManager.persisted());
+    }
+    if (already) {
+      return { supported: true, persisted: true };
+    }
+    if (typeof storageManager.persist === "function") {
+      const granted = Boolean(await storageManager.persist());
+      return { supported: true, persisted: granted };
+    }
+    return { supported: false, persisted: false };
+  } catch (err) {
+    return { supported: false, persisted: false, error: err?.message || "Storage persistence check failed." };
+  }
+}
+
+/**
+ * Estimates browser storage quota usage and flags when usage reaches >= 80%.
+ */
+export async function getStorageQuotaStatus(storageManager = typeof navigator !== "undefined" ? navigator.storage : null) {
+  if (!storageManager || typeof storageManager.estimate !== "function") {
+    return { supported: false, usage: 0, quota: 0, ratio: 0, percent: 0, isWarning: false };
+  }
+  try {
+    const est = await storageManager.estimate();
+    const usage = Math.max(0, Number(est?.usage) || 0);
+    const quota = Math.max(0, Number(est?.quota) || 0);
+    const ratio = quota > 0 ? usage / quota : 0;
+    const percent = Math.round(ratio * 1000) / 10;
+    return {
+      supported: true,
+      usage,
+      quota,
+      ratio,
+      percent,
+      isWarning: quota > 0 && ratio >= STORAGE_QUOTA_WARNING_THRESHOLD
+    };
+  } catch (err) {
+    return {
+      supported: false,
+      usage: 0,
+      quota: 0,
+      ratio: 0,
+      percent: 0,
+      isWarning: false,
+      error: err?.message || "Quota estimate failed."
+    };
+  }
 }

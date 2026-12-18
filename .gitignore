@@ -28,8 +28,13 @@ Thumbs.db
 android/.gradle/
 android/app/build/
 android/build/
+android/capacitor-cordova-android-plugins/build/
 *.apk
 *.aab
+*.keystore
+*.jks
+.env
+.env.*
 .idea/caches/
 
 # Logs & temp

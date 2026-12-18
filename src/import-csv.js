@@ -1,7 +1,8 @@
 // Multi-App CSV Importer
 // Resilient parser for FitNotes (Android/iOS), Strong, Hevy, Apple Health, and standard spreadsheets.
 
-import { BUILT_IN_EXERCISES } from "./muscle-data.js";
+import { BUILT_IN_EXERCISES, getWorkoutDetailStatus, evaluateLoggingStatus } from "./muscle-data.js";
+import { isValidCalendarDate } from "./store.js";
 
 /**
  * RFC 4180 compliant CSV parser.
@@ -64,10 +65,22 @@ const COLUMN_ALIASES = [
   ["weightLb", ["weight lbs", "weight lb", "weight_lbs", "weight(lbs)"]],
   ["weight", ["weight", "load"]],
   ["reps", ["reps", "repetitions", "rep count"]],
-  ["duration", ["seconds", "duration_seconds", "duration seconds", "time_seconds"]],
-  ["distance", ["distance", "distance km", "distance_km"]],
   ["effort", ["rpe", "rir", "effort", "notes", "comment", "exercise_notes"]]
 ];
+
+let importIdSeq = 0;
+
+/**
+ * Generates a collision-resistant ID with the given prefix while preserving
+ * the existing `custom_` / `imp_` ID format.
+ */
+export function generateImportId(prefix = "imp_") {
+  importIdSeq = (importIdSeq + 1) % 1_000_000;
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `${prefix}${globalThis.crypto.randomUUID()}`;
+  }
+  return `${prefix}${Date.now().toString(36)}_${importIdSeq}_${Math.random().toString(36).slice(2, 8)}`;
+}
 
 function buildHeaderMap(headerRow) {
   const map = {};
@@ -84,6 +97,61 @@ function buildHeaderMap(headerRow) {
   return map;
 }
 
+/**
+ * Parses a CSV date/time string into an ISO YYYY-MM-DD calendar date and optional HH:MM time.
+ * Supported date formats:
+ *   - YYYY-MM-DD (ISO)
+ *   - YYYY/MM/DD
+ *   - DD/MM/YYYY (unambiguous when first part > 12)
+ *   - MM/DD/YYYY (unambiguous when second part > 12)
+ * Deterministic ambiguity rule: when both parts are <= 12 (e.g. 03/04/2026),
+ * interprets DD/MM/YYYY (day first) deterministically rather than guessing by locale.
+ * Returns null if invalid or not a real calendar date.
+ */
+export function parseCSVDateTime(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+
+  const parts = trimmed.split(/\s+/);
+  const datePart = parts[0];
+  const parsedTime = parts[1] ? parts[1].slice(0, 5) : "";
+
+  const pad2 = (n) => String(n).padStart(2, "0");
+  let candidate = "";
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
+    candidate = datePart;
+  } else {
+    const ymdSlash = datePart.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+    if (ymdSlash) {
+      candidate = `${ymdSlash[1]}-${pad2(ymdSlash[2])}-${pad2(ymdSlash[3])}`;
+    } else {
+      const dmyOrMdy = datePart.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      if (dmyOrMdy) {
+        const first = Number(dmyOrMdy[1]);
+        const second = Number(dmyOrMdy[2]);
+        const year = dmyOrMdy[3];
+
+        if (first > 12 && second <= 12) {
+          // Unambiguous DD/MM/YYYY
+          candidate = `${year}-${pad2(second)}-${pad2(first)}`;
+        } else if (second > 12 && first <= 12) {
+          // Unambiguous MM/DD/YYYY
+          candidate = `${year}-${pad2(first)}-${pad2(second)}`;
+        } else {
+          // Ambiguous (both <= 12) or out-of-range (>12/>12): apply deterministic DD/MM/YYYY
+          candidate = `${year}-${pad2(second)}-${pad2(first)}`;
+        }
+      }
+    }
+  }
+
+  if (!isValidCalendarDate(candidate)) {
+    return null;
+  }
+
+  return { date: candidate, time: parsedTime };
+}
 /**
  * Heuristic mapping for exercise names to canonical 16-muscle groupings.
  */
@@ -117,7 +185,7 @@ function inferMuscleMapping(exerciseName = "", category = "") {
   if (target.includes("crunch") || target.includes("plank") || target.includes("ab") || target.includes("core")) {
     return { primary: ["abs"], secondary: ["obliques"] };
   }
-  return { primary: ["chest"], secondary: [] };
+  return { primary: [], secondary: [] };
 }
 
 /**
@@ -153,26 +221,10 @@ export function importWorkoutCSV(csvText, existingCustomExercises = []) {
     const rawExName = row[headerMap.exercise]?.trim();
     if (!rawDate || !rawExName) continue;
 
-    // Parse date (supports YYYY-MM-DD, YYYY-MM-DD HH:MM:SS, DD/MM/YYYY, MM/DD/YYYY)
-    let parsedDate = "";
-    let parsedTime = "";
-
-    if (rawDate.includes(" ")) {
-      const parts = rawDate.split(" ");
-      parsedDate = parts[0];
-      parsedTime = parts[1]?.slice(0, 5) || "";
-    } else {
-      parsedDate = rawDate;
-    }
-
-    // Standardize date to YYYY-MM-DD
-    if (parsedDate.includes("/")) {
-      const dp = parsedDate.split("/");
-      if (dp[2].length === 4) {
-        // DD/MM/YYYY or MM/DD/YYYY
-        parsedDate = `${dp[2]}-${String(dp[0]).padStart(2, "0")}-${String(dp[1]).padStart(2, "0")}`;
-      }
-    }
+    const parsedDateTime = parseCSVDateTime(rawDate);
+    if (!parsedDateTime) continue;
+    const parsedDate = parsedDateTime.date;
+    const parsedTime = parsedDateTime.time;
 
     // Parse weight and convert lbs to kg if needed
     let weight = 0;
@@ -185,8 +237,11 @@ export function importWorkoutCSV(csvText, existingCustomExercises = []) {
       weight = parseFloat(row[headerMap.weight]) || 0;
     }
 
-    // Parse reps
-    const reps = headerMap.reps !== undefined ? parseInt(row[headerMap.reps], 10) || 1 : 1;
+    // Parse reps strictly: only positive integers allowed; never fabricate 1 rep for 0/negative/blank/non-numeric
+    const rawReps = headerMap.reps !== undefined ? String(row[headerMap.reps] ?? "").trim() : "";
+    if (!/^\d+$/.test(rawReps)) continue;
+    const reps = Number(rawReps);
+    if (!Number.isInteger(reps) || reps <= 0) continue;
     const effort = headerMap.effort !== undefined ? String(row[headerMap.effort] || "").trim() : "";
     const workoutTitle = (headerMap.workoutName !== undefined && row[headerMap.workoutName]?.trim()) || "Workout Session";
     const category = (headerMap.category !== undefined && row[headerMap.category]?.trim()) || "General";
@@ -198,10 +253,12 @@ export function importWorkoutCSV(csvText, existingCustomExercises = []) {
     if (!matchedEx) {
       const mapping = inferMuscleMapping(rawExName, category);
       matchedEx = {
-        id: "custom_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+        id: generateImportId("custom_"),
         name: rawExName,
         category: category || "Strength",
         isCustom: true,
+        defaultPrimary: mapping.primary,
+        defaultSecondary: mapping.secondary,
         muscleMapping: mapping
       };
       knownExercises.set(exKey, matchedEx);
@@ -212,7 +269,7 @@ export function importWorkoutCSV(csvText, existingCustomExercises = []) {
     const sessionKey = `${parsedDate}__${workoutTitle}`;
     if (!workoutsByDate.has(sessionKey)) {
       workoutsByDate.set(sessionKey, {
-        id: "imp_" + Date.now() + "_" + Math.floor(Math.random() * 100000),
+        id: generateImportId("imp_"),
         date: parsedDate,
         time: parsedTime || "10:00",
         title: workoutTitle,
@@ -246,7 +303,21 @@ export function importWorkoutCSV(csvText, existingCustomExercises = []) {
     totalSetsCount++;
   }
 
-  const workouts = Array.from(workoutsByDate.values());
+  const createdAt = new Date().toISOString();
+  const workouts = Array.from(workoutsByDate.values()).map((session) => {
+    const detailStatus = getWorkoutDetailStatus({
+      exercises: session.exercises,
+      isLegacy: false
+    });
+    return {
+      ...session,
+      createdAt,
+      isLegacy: false,
+      detailStatus,
+      hasDetailedMuscles: detailStatus === "detailed",
+      loggingStatus: evaluateLoggingStatus(session.date, createdAt)
+    };
+  });
 
   return {
     workouts,
@@ -257,5 +328,48 @@ export function importWorkoutCSV(csvText, existingCustomExercises = []) {
       totalExercises: knownExercises.size
     }
   };
+}
+
+/**
+ * Builds a deterministic signature for a workout session based on date, title,
+ * exercises, and set details (reps, weight, effort).
+ */
+export function buildWorkoutSignature(workout) {
+  if (!workout || typeof workout !== "object") return "";
+  const date = String(workout.date || "").trim();
+  const title = String(workout.title || "").trim().toLowerCase();
+  const exercises = (Array.isArray(workout.exercises) ? workout.exercises : []).map((ex) => ({
+    name: String(ex?.name || "").trim().toLowerCase(),
+    sets: (Array.isArray(ex?.sets) ? ex.sets : []).map((s) => ({
+      reps: Number(s?.reps) || 0,
+      weight: Number(s?.weight) || 0,
+      effort: s?.effort ? String(s.effort).trim() : ""
+    }))
+  }));
+  return JSON.stringify({ date, title, exercises });
+}
+
+/**
+ * Filters out imported workouts that match existing workouts by exact signature.
+ * Preserves existing records and distinct sessions on the same date.
+ */
+export function deduplicateImportedWorkouts(importedWorkouts, existingWorkouts = []) {
+  const existingSignatures = new Set(
+    (Array.isArray(existingWorkouts) ? existingWorkouts : []).map(buildWorkoutSignature)
+  );
+  const uniqueWorkouts = [];
+  let skippedDuplicates = 0;
+
+  for (const workout of Array.isArray(importedWorkouts) ? importedWorkouts : []) {
+    const sig = buildWorkoutSignature(workout);
+    if (sig && existingSignatures.has(sig)) {
+      skippedDuplicates++;
+      continue;
+    }
+    if (sig) existingSignatures.add(sig);
+    uniqueWorkouts.push(workout);
+  }
+
+  return { uniqueWorkouts, skippedDuplicates };
 }
 

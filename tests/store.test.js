@@ -36,7 +36,12 @@ import {
   normalizeWaterLogs,
   toUnambiguousNumber,
   saveData,
-  loadData
+  loadData,
+  NUTRITION_LIMITS,
+  MAX_BACKUP_ARRAY_ITEMS,
+  STORAGE_QUOTA_WARNING_THRESHOLD,
+  requestPersistentStorage,
+  getStorageQuotaStatus
 } from "../src/store.js";
 import { estimateFood, calculateScaledNutrition } from "../src/food-estimator.js";
 
@@ -2053,4 +2058,149 @@ test("Sub-step 2.4: Group 21 - Backup backward compatibility without attachments
     entries: [{ name: "Banana", calories: 105 }]
   };
   assert.equal(validateBackup(standardV1).valid, true);
+});
+
+test("Pentest: Backup rejects __proto__, constructor, prototype pollution, non-plain objects, and oversized arrays", () => {
+  const pollutedTopLevel = JSON.parse('{"version":3,"entries":[],"__proto__":{"isAdmin":true}}');
+  const resTop = validateBackup(pollutedTopLevel);
+  assert.equal(resTop.valid, false);
+  assert.ok(resTop.error.includes("__proto__"));
+
+  const pollutedNested = JSON.parse('{"version":3,"entries":[{"id":"e1","date":"2026-12-06","name":"Oats","calories":150,"constructor":{"prototype":{"hacked":1}}}]}');
+  const resNested = validateBackup(pollutedNested);
+  assert.equal(resNested.valid, false);
+  assert.ok(resNested.error.includes("constructor"));
+
+  const pollutedDeepProto = JSON.parse('{"version":3,"entries":[],"profile":{"prototype":{"polluted":true}}}');
+  assert.equal(validateBackup(pollutedDeepProto).valid, false);
+
+  class CustomClass {
+    constructor() {
+      this.version = 3;
+      this.entries = [];
+    }
+  }
+  assert.equal(validateBackup(new CustomClass()).valid, false);
+
+  const oversizedEntries = Array.from({ length: MAX_BACKUP_ARRAY_ITEMS + 1 }, () => null);
+  const resOversized = validateBackup({ version: 3, entries: oversizedEntries });
+  assert.equal(resOversized.valid, false);
+  assert.ok(resOversized.error.includes("exceeds limit"));
+});
+
+test("Pentest: Entry & custom food reject negative, NaN, Infinity, whitespace names, and extreme bounds", () => {
+  const baseDate = "2026-12-06";
+  assert.equal(validateEntry({ id: "e1", date: baseDate, name: "   ", calories: 200 }).valid, false);
+  assert.equal(validateEntry({ id: "e2", date: baseDate, name: "Test", calories: -10 }).valid, false);
+  assert.equal(validateEntry({ id: "e3", date: baseDate, name: "Test", calories: NaN }).valid, false);
+  assert.equal(validateEntry({ id: "e4", date: baseDate, name: "Test", calories: Infinity }).valid, false);
+  assert.equal(validateEntry({ id: "e5", date: baseDate, name: "Test", calories: "400" }).valid, false);
+  assert.equal(validateEntry({ id: "e6", date: baseDate, name: "Extreme", calories: 99999999 }).valid, false);
+  assert.equal(validateEntry({ id: "e7", date: baseDate, name: "Extreme Protein", calories: 500, protein: NUTRITION_LIMITS.protein + 1 }).valid, false);
+  assert.equal(validateEntry({ id: "e8", date: baseDate, name: "Valid Meal", calories: 650, protein: 45, carbs: 70, fat: 18, fibre: 8 }).valid, true);
+
+  assert.equal(validateCustomFood({ name: "  ", calories: 100 }).valid, false);
+  assert.equal(validateCustomFood({ name: "Bar", calories: 99999999 }).valid, false);
+  assert.equal(validateCustomFood({ name: "Shake", calories: 200, protein: -5 }).valid, false);
+});
+
+test("Pentest: Food estimator handles comma decimals, custom fallback safety, and refuses unknown fabrication", () => {
+  const commaRoti = estimateFood("1,5 rotis");
+  const dotRoti = estimateFood("1.5 rotis");
+  assert.ok(commaRoti);
+  assert.equal(commaRoti.calories, dotRoti.calories);
+  assert.equal(commaRoti.protein, dotRoti.protein);
+
+  const commaDal = estimateFood("2,5 bowls dal");
+  const dotDal = estimateFood("2.5 bowls dal");
+  assert.ok(commaDal);
+  assert.equal(commaDal.calories, dotDal.calories);
+
+  const partialCustom = estimateFood("2 custom bar", [{ name: "custom bar", calories: 150 }]);
+  assert.ok(partialCustom);
+  assert.equal(partialCustom.calories, 300);
+  assert.equal(partialCustom.protein, 0);
+
+  assert.equal(estimateFood("mystery alien dish"), null);
+});
+
+test("Pentest: Corrupted or partial v1 data migrates cleanly to v3 without fabrication", () => {
+  const partialV1 = {
+    profile: { name: "Arjun", weight: 76 },
+    entries: [
+      { name: "Legacy Oats", calories: "240", protein: "8" },
+      { name: "   ", calories: 500 },
+      null,
+      { name: "Valid Legacy", calories: 300, protein: -5 }
+    ],
+    workouts: "corrupt-string",
+    waterLogs: { "2026-12-01": "1500" }
+  };
+
+  const migrated = migrateData(partialV1);
+  assert.equal(migrated.version, CURRENT_SCHEMA_VERSION);
+  assert.equal(migrated.entries.length, 2);
+  assert.equal(migrated.entries[0].calories, 240);
+  assert.equal(migrated.entries[0].protein, 8);
+  assert.equal(migrated.entries[1].protein, undefined);
+  assert.deepEqual(migrated.workouts, []);
+  assert.equal(migrated.waterLogs["2026-12-01"], 1500);
+});
+
+test("Pentest: Merge vs Replace deduplication and conflict resolution", () => {
+  const existing = {
+    ...blankData(),
+    entries: [{ id: "e-same", date: "2026-12-06", name: "Existing Meal", calories: 300, protein: 20, carbs: 30, fat: 10, fibre: 3 }],
+    waterLogs: { "2026-12-06": 2000 }
+  };
+  const incoming = {
+    version: CURRENT_SCHEMA_VERSION,
+    entries: [
+      { id: "e-same", date: "2026-12-06", name: "Duplicate Should Skip", calories: 999 },
+      { id: "e-new", date: "2026-12-06", name: "New Meal", calories: 450, protein: 30, carbs: 40, fat: 15, fibre: 5 }
+    ],
+    waterLogs: { "2026-12-06": 1200, "2026-12-05": 1800 }
+  };
+
+  const merged = mergeData(existing, incoming);
+  assert.equal(merged.entries.length, 2);
+  assert.equal(merged.entries.find((e) => e.id === "e-same").name, "Existing Meal");
+  assert.equal(merged.waterLogs["2026-12-06"], 2000);
+  assert.equal(merged.waterLogs["2026-12-05"], 1800);
+
+  const replaced = mergeData(blankData(), incoming);
+  assert.equal(replaced.entries.length, 2);
+  assert.equal(replaced.entries.find((e) => e.id === "e-same").name, "Duplicate Should Skip");
+  assert.equal(replaced.waterLogs["2026-12-06"], 1200);
+});
+
+test("Pentest: Storage persistence and 80% quota threshold warning logic", async () => {
+  const grantedRes = await requestPersistentStorage({
+    persisted: async () => false,
+    persist: async () => true
+  });
+  assert.equal(grantedRes.supported, true);
+  assert.equal(grantedRes.persisted, true);
+
+  const deniedRes = await requestPersistentStorage({
+    persisted: async () => false,
+    persist: async () => false
+  });
+  assert.equal(deniedRes.supported, true);
+  assert.equal(deniedRes.persisted, false);
+
+  const unsupportedRes = await requestPersistentStorage(null);
+  assert.equal(unsupportedRes.supported, false);
+
+  const underQuota = await getStorageQuotaStatus({
+    estimate: async () => ({ usage: 50 * 1024 * 1024, quota: 100 * 1024 * 1024 })
+  });
+  assert.equal(underQuota.isWarning, false);
+  assert.equal(underQuota.percent, 50);
+
+  const exactWarningQuota = await getStorageQuotaStatus({
+    estimate: async () => ({ usage: 80 * 1024 * 1024, quota: 100 * 1024 * 1024 })
+  });
+  assert.equal(exactWarningQuota.isWarning, true);
+  assert.ok(exactWarningQuota.ratio >= STORAGE_QUOTA_WARNING_THRESHOLD);
 });

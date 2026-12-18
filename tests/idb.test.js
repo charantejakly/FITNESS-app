@@ -479,3 +479,95 @@ test("Sub-step 2.4: 17. Reset and Replace do not automatically clear IndexedDB",
 
   await deleteAttachment(photoId);
 });
+
+test("Pentest: End-to-end log -> photo -> full backup -> clear -> restore restores entry & photo bytes", async () => {
+  const photoId = "e2e-photo-1";
+  const initialState = blankData();
+  initialState.entries.push({
+    id: "e2e-entry-1",
+    date: "2026-12-06",
+    name: "2 rotis with dal",
+    calories: 360,
+    protein: 14,
+    carbs: 62,
+    fat: 6,
+    fibre: 8,
+    photoId
+  });
+  const savedId = await saveAttachment(photoId, SAMPLE_IMG, { entryName: "2 rotis with dal" });
+  assert.equal(savedId, photoId);
+
+  const allAttachments = await getAllAttachments();
+  const fullBackupJson = JSON.stringify({
+    ...initialState,
+    attachments: allAttachments
+  });
+
+  // Clear local state AND remove attachment from IndexedDB
+  await deleteAttachment(photoId);
+  assert.equal(await getAttachment(photoId), null);
+
+  // Parse, validate, and restore backup from scratch
+  const parsed = JSON.parse(fullBackupJson);
+  const validation = validateBackup(parsed);
+  assert.equal(validation.valid, true);
+
+  const importRes = await importAttachments(parsed.attachments);
+  assert.equal(importRes.success, true);
+  assert.equal(importRes.count, 1);
+
+  const restoredState = mergeData(blankData(), parsed);
+  assert.equal(restoredState.entries.length, 1);
+  assert.equal(restoredState.entries[0].photoId, photoId);
+  assert.equal(await getAttachment(photoId), SAMPLE_IMG);
+
+  await deleteAttachment(photoId);
+});
+
+test("Pentest: saveAttachment rejects gracefully when transaction aborts or quota fails", async () => {
+  if (typeof window !== "undefined") {
+    // Window.indexedDB is non-writable in browsers; test invalid/empty rejection path safely in browser runtime
+    const emptyRes = await saveAttachment("bad-id-empty", null);
+    assert.equal(emptyRes, null);
+    return;
+  }
+  const origIndexedDB = globalThis.indexedDB;
+  try {
+    globalThis.indexedDB = {
+      open() {
+        const req = { onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          const fakeDb = {
+            transaction() {
+              const tx = {
+                error: new DOMException("QuotaExceededError", "QuotaExceededError"),
+                onabort: null,
+                onerror: null,
+                objectStore() {
+                  return {
+                    put() {
+                      const putReq = { onsuccess: null, onerror: null, error: new DOMException("Quota exceeded", "QuotaExceededError") };
+                      queueMicrotask(() => {
+                        if (putReq.onerror) putReq.onerror();
+                      });
+                      return putReq;
+                    }
+                  };
+                }
+              };
+              return tx;
+            }
+          };
+          req.result = fakeDb;
+          if (req.onsuccess) req.onsuccess();
+        });
+        return req;
+      }
+    };
+
+    const res = await saveAttachment("quota-fail-1", SAMPLE_IMG);
+    assert.equal(res, null);
+  } finally {
+    globalThis.indexedDB = origIndexedDB;
+  }
+});

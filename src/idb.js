@@ -13,19 +13,24 @@ export function getDbName() {
 
 function openDb() {
   return new Promise((resolve, reject) => {
-    if (typeof indexedDB === "undefined") {
-      resolve(null);
-      return;
-    }
-    const req = indexedDB.open(activeDbName, DB_VERSION);
-    req.onupgradeneeded = (e) => {
-      const db = e.target.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: "id" });
+    try {
+      if (typeof indexedDB === "undefined") {
+        resolve(null);
+        return;
       }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+      const req = indexedDB.open(activeDbName, DB_VERSION);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME, { keyPath: "id" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("Failed to open IndexedDB."));
+      req.onblocked = () => console.warn("IndexedDB open blocked by another open tab.");
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
@@ -75,11 +80,26 @@ export async function saveAttachment(id, blobOrDataUrl, meta = {}) {
         ...meta,
         updatedAt: meta.updatedAt || new Date().toISOString()
       };
+      let resolved = false;
+      const finish = (val) => {
+        if (!resolved) {
+          resolved = true;
+          resolve(val);
+        }
+      };
       const req = store.put(item);
-      req.onsuccess = () => resolve(cleanId);
+      req.onsuccess = () => finish(cleanId);
       req.onerror = () => {
         console.warn("IndexedDB saveAttachment failed:", req.error);
-        resolve(null);
+        finish(null);
+      };
+      tx.onabort = () => {
+        console.warn("IndexedDB saveAttachment transaction aborted:", tx.error);
+        finish(null);
+      };
+      tx.onerror = () => {
+        console.warn("IndexedDB saveAttachment transaction error:", tx.error);
+        finish(null);
       };
     });
   } catch (err) {
@@ -131,15 +151,23 @@ export async function deleteAttachment(id) {
 }
 
 export async function getAllAttachmentIds() {
-  const db = await openDb();
-  if (!db) return [];
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.getAllKeys();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
+  try {
+    const db = await openDb();
+    if (!db) return [];
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => {
+        console.warn("IndexedDB getAllAttachmentIds failed:", req.error);
+        resolve([]);
+      };
+    });
+  } catch (err) {
+    console.warn("IndexedDB error in getAllAttachmentIds:", err);
+    return [];
+  }
 }
 
 export async function getAllAttachments() {
@@ -341,5 +369,42 @@ export async function importAttachments(attachmentsMap) {
       store.put(record);
     }
   });
+}
+
+/**
+ * Safely deletes orphaned attachment IDs after rechecking live references
+ * immediately prior to each deletion. Handles partial failures gracefully.
+ */
+export async function cleanupOrphanedAttachments(
+  orphanIds = [],
+  getCurrentEntriesFn = () => [],
+  { countRefsFn = countAttachmentReferences, deleteFn = deleteAttachment } = {}
+) {
+  const deletedIds = [];
+  const skippedReferencedIds = [];
+  const failedIds = [];
+
+  for (const rawId of Array.isArray(orphanIds) ? orphanIds : []) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id) continue;
+    const currentEntries = typeof getCurrentEntriesFn === "function" ? getCurrentEntriesFn() : [];
+    const refs = countRefsFn(id, currentEntries);
+    if (refs > 0) {
+      skippedReferencedIds.push(id);
+      continue;
+    }
+    try {
+      const ok = await deleteFn(id);
+      if (ok) {
+        deletedIds.push(id);
+      } else {
+        failedIds.push(id);
+      }
+    } catch {
+      failedIds.push(id);
+    }
+  }
+
+  return { deletedIds, skippedReferencedIds, failedIds };
 }
 

@@ -1,5 +1,9 @@
 {
   "appId": "com.leanmode.tracker",
   "appName": "LEAN MODE",
-  "webDir": "dist"
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  }
 }
